@@ -48,6 +48,7 @@ extern void cache_prefetch(dev_t mountID, ino_t vnodeID, off_t offset, size_t si
 extern status_t file_map_init(void);
 extern status_t file_cache_init_post_boot_device(void);
 extern status_t file_cache_init(void);
+extern bool file_cache_is_zero_write(const io_request* request);
 
 #ifdef __cplusplus
 }

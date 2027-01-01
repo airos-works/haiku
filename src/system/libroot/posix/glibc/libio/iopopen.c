@@ -44,19 +44,10 @@
 #include <kernel-features.h>
 #else
 #include <fcntl.h>
+#include <spawn.h>
 #define __ASSUME_PIPE2
 #define __pipe2 pipe2
 #define __fcntl fcntl
-#endif
-
-#ifndef _IO_fork
-#define _IO_fork fork
-extern _IO_pid_t _IO_fork (void) __THROW;
-#endif
-
-#ifndef _IO_dup2
-#define _IO_dup2 dup2
-extern int _IO_dup2 (int fd, int fd2) __THROW;
 #endif
 
 #ifndef _IO_waitpid
@@ -65,13 +56,6 @@ extern int _IO_dup2 (int fd, int fd2) __THROW;
 #else
 #define _IO_waitpid waitpid
 #endif
-#endif
-
-#ifndef _IO_execl
-#define _IO_execl execl
-#endif
-#ifndef _IO__exit
-#define _IO__exit _exit
 #endif
 
 #ifndef _IO_close
@@ -180,55 +164,65 @@ _IO_new_proc_open (fp, command, mode)
       read_or_write = _IO_NO_READS;
     }
 
-  ((_IO_proc_file *) fp)->pid = child_pid = _IO_fork ();
-  if (child_pid == 0)
-    {
-      int child_std_end = do_read ? 1 : 0;
-      struct _IO_proc_file *p;
+  /* Haiku: posix_spawn() starts the shell without a copy of our memory, which
+     fork() makes, and which takes long if there is much of it.  */
+  {
+    const char *shell_args[] = { "sh", "-c", command, NULL };
+    int child_std_end = do_read ? 1 : 0;
+    posix_spawn_file_actions_t actions;
+    int error;
 
-#ifndef __ASSUME_PIPE2
-      /* If we have pipe2 the descriptor is marked for close-on-exec.  */
-      _IO_close (parent_end);
-#endif
-      if (child_end != child_std_end)
-	{
-	  _IO_dup2 (child_end, child_std_end);
-#ifndef __ASSUME_PIPE2
-	  _IO_close (child_end);
-#endif
-	}
-#ifdef O_CLOEXEC
-      else
-	{
-	  /* The descriptor is already the one we will use.  But it must
-	     not be marked close-on-exec.  Undo the effects.  */
-# ifndef __ASSUME_PIPE2
-	  if (__have_pipe2 > 0)
-# endif
-	    __fcntl (child_end, F_SETFD, 0);
-	}
-#endif
-      /* POSIX.2:  "popen() shall ensure that any streams from previous
-         popen() calls that remain open in the parent process are closed
-	 in the new child process." */
-      for (p = proc_file_chain; p; p = p->next)
-	{
-	  int fd = _IO_fileno ((_IO_FILE *) p);
+    error = posix_spawn_file_actions_init (&actions);
+    if (error == 0)
+      {
+	struct _IO_proc_file *p;
 
-	  /* If any stream from previous popen() calls has fileno
-	     child_std_end, it has been already closed by the dup2 syscall
-	     above.  */
-	  if (fd != child_std_end)
-	    _IO_close (fd);
-	}
+	/* The new descriptor is not marked close-on-exec, even if it is the one
+	   the child has already.  */
+	error = posix_spawn_file_actions_adddup2 (&actions, child_end,
+						  child_std_end);
 
-      _IO_execl ("/bin/sh", "sh", "-c", command, (char *) 0);
-      _IO__exit (127);
-    }
+	/* POSIX.2:  "popen() shall ensure that any streams from previous
+	   popen() calls that remain open in the parent process are closed
+	   in the new child process." */
+#ifdef _IO_MTSAFE_IO
+	_IO_cleanup_region_start_noarg (unlock);
+	_IO_lock_lock (proc_file_chain_lock);
+#endif
+	for (p = proc_file_chain; p && error == 0; p = p->next)
+	  {
+	    int fd = _IO_fileno ((_IO_FILE *) p);
+
+	    /* If any stream from previous popen() calls has fileno
+	       child_std_end, it has been already closed by the dup2 above.  */
+	    if (fd >= 0 && fd != child_std_end)
+	      error = posix_spawn_file_actions_addclose (&actions, fd);
+	  }
+#ifdef _IO_MTSAFE_IO
+	_IO_lock_unlock (proc_file_chain_lock);
+	_IO_cleanup_region_end (0);
+#endif
+
+	if (error == 0)
+	  error = posix_spawn (&child_pid, "/bin/sh", &actions, NULL,
+			       (char *const *) shell_args, environ);
+	posix_spawn_file_actions_destroy (&actions);
+      }
+
+    if (error != 0)
+      {
+	child_pid = -1;
+	__set_errno (error);
+      }
+    ((_IO_proc_file *) fp)->pid = child_pid;
+  }
+
   _IO_close (child_end);
   if (child_pid < 0)
     {
+      int error = errno;
       _IO_close (parent_end);
+      __set_errno (error);
       return NULL;
     }
 

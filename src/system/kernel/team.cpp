@@ -47,6 +47,7 @@
 #include <restrictions.h>
 #include <safemode.h>
 #include <sem.h>
+#include <spawn_defs.h>
 #include <syscall_process_info.h>
 #include <syscall_load_image.h>
 #include <syscall_restart.h>
@@ -95,6 +96,20 @@ struct team_arg {
 
 
 static const int32 kMaxForkCopyRetries = 50;
+
+/*!	What the main thread of a team made by posix_spawn() has to do before it
+	executes the program. The new team owns it while it does that, as it may be
+	killed meanwhile.
+*/
+struct spawn_args : AssociatedData {
+	spawn_team_info		info;
+	spawn_file_action*	actions;
+	char*				paths;
+	team_arg*			exec_args;
+		// NULL, if info.exec_error is set
+
+	virtual				~spawn_args();
+};
 
 
 namespace {
@@ -1648,6 +1663,44 @@ create_team_arg(struct team_arg** _teamArg, const char* path, char** flatArgs,
 }
 
 
+/*!	Notes why the current team, made by posix_spawn(), is about to end without
+	having executed its program. The parent, if it still waits, gets the error
+	when the team is gone. Otherwise nothing happens.
+*/
+static void
+set_spawn_error(Team* team, status_t error)
+{
+	TeamLocker teamLocker(team);
+
+	if (team->loading_info != NULL && team->loading_info->spawned)
+		team->loading_info->result = error < B_OK ? error : B_ERROR;
+}
+
+
+/*!	Tells a parent that waits in posix_spawn(), that the program is executed. */
+static void
+notify_spawn_executed(Team* team)
+{
+	TeamLocker teamLocker(team);
+
+	if (team->loading_info != NULL && team->loading_info->until_exec) {
+		team->loading_info->condition.NotifyAll();
+		team->loading_info = NULL;
+	}
+}
+
+
+/*!	Whether posix_spawn() is going to return an error to the waiting parent, as
+	the program could not be executed. The team must be locked.
+*/
+bool
+team_spawn_has_failed(Team* team)
+{
+	return team->loading_info != NULL && team->loading_info->spawned
+		&& team->loading_info->result != B_OK;
+}
+
+
 static status_t
 team_create_thread_start_internal(void* args)
 {
@@ -1786,6 +1839,8 @@ team_create_thread_start_internal(void* args)
 
 	TRACE(("team_create_thread_start: loaded elf. entry = %#lx\n", entry));
 
+	notify_spawn_executed(team);
+
 	// enter userspace -- returns only in case of error
 	return thread_enter_userspace_new_team(thread, (addr_t)entry,
 		programArgs, team->commpage_address);
@@ -1795,7 +1850,8 @@ team_create_thread_start_internal(void* args)
 static status_t
 team_create_thread_start(void* args)
 {
-	team_create_thread_start_internal(args);
+	status_t error = team_create_thread_start_internal(args);
+	set_spawn_error(thread_get_current_thread()->team, error);
 	team_init_exit_info_on_error(thread_get_current_thread()->team);
 	thread_exit();
 		// does not return
@@ -1851,6 +1907,8 @@ load_image_internal(char**& _flatArgs, size_t flatArgsSize, int32 argCount,
 		loadingInfo.condition.Init(team, "image load");
 		loadingInfo.condition.Add(&loadingWaitEntry);
 		loadingInfo.result = B_ERROR;
+		loadingInfo.spawned = false;
+		loadingInfo.until_exec = false;
 		team->loading_info = &loadingInfo;
 		teamLoadingReference = teamReference;
 	}
@@ -2150,6 +2208,7 @@ exec_team_args(struct team_arg* teamArgs)
 	status = create_team_user_data(team);
 	if (status != B_OK) {
 		// creating the user data failed -- we're toast
+		set_spawn_error(team, status);
 		free_team_arg(teamArgs);
 		exit_thread(status);
 		return status;
@@ -2196,8 +2255,10 @@ exec_team_args(struct team_arg* teamArgs)
 		// prepare the stack, load the runtime loader, and enter userspace
 		team_create_thread_start(teamArgs);
 			// does never return
-	} else
+	} else {
+		set_spawn_error(team, status);
 		free_team_arg(teamArgs);
+	}
 
 	// Sorry, we have to kill ourselves, there is no way out anymore
 	// (without any areas left and all that).
@@ -2327,8 +2388,151 @@ copy_team_areas(Team* team, Thread* thread, bool& _changed)
 }
 
 
+spawn_args::~spawn_args()
+{
+	free(actions);
+	free(paths);
+	free_team_arg(exec_args);
+}
+
+
+/*!	Carries out one file action in the current team, whose main thread this is.
+	The path is in user memory, so that this is the same as when the program did
+	it with system calls.
+*/
+static status_t
+perform_spawn_action(const spawn_file_action& action, const char* userPaths)
+{
+	switch (action.type) {
+		case SPAWN_ACTION_OPEN:
+		{
+			// what was open there is closed first (POSIX)
+			_user_close(action.fd);
+
+			int fd = _user_open(AT_FDCWD, userPaths + action.path,
+				action.open_mode, action.permissions);
+			if (fd < 0 || fd == action.fd)
+				return fd < 0 ? fd : B_OK;
+
+			int result = _user_dup2(fd, action.fd,
+				action.open_mode & (O_CLOEXEC | O_CLOFORK));
+			_user_close(fd);
+			return result < 0 ? result : B_OK;
+		}
+
+		case SPAWN_ACTION_CLOSE:
+			// not an error, if it is not open
+			_user_close(action.fd);
+			return B_OK;
+
+		case SPAWN_ACTION_DUP2:
+		{
+			if (action.source_fd == action.fd) {
+				// dup2() would do nothing, but here the program shall get it
+				return _user_fcntl(action.fd, F_SETFD, 0);
+			}
+			int result = _user_dup2(action.source_fd, action.fd, 0);
+			return result < 0 ? result : B_OK;
+		}
+
+		case SPAWN_ACTION_CHDIR:
+			return _user_setcwd(AT_FDCWD, userPaths + action.path);
+
+		case SPAWN_ACTION_FCHDIR:
+			return _user_setcwd(action.fd, NULL);
+	}
+
+	return B_BAD_VALUE;
+}
+
+
+/*!	Does everything posix_spawn() was told, but for executing the program. */
+static status_t
+prepare_spawned_team(const spawn_args* args)
+{
+	Thread* thread = thread_get_current_thread();
+	const char* userPaths = (const char*)(thread->user_stack_base
+		+ thread->user_stack_size + TLS_SIZE);
+
+	if (args->info.paths_size > 0
+		&& user_memcpy((void*)userPaths, args->paths, args->info.paths_size)
+			!= B_OK) {
+		return B_NO_MEMORY;
+	}
+
+	if ((args->info.flags & SPAWN_NEW_SESSION) != 0) {
+		pid_t result = _user_setsid();
+		if (result < 0)
+			return result;
+	}
+
+	if ((args->info.flags & SPAWN_SET_PROCESS_GROUP) != 0) {
+		pid_t result = _user_setpgid(0, args->info.process_group);
+		if (result < 0)
+			return result;
+	}
+
+	for (uint32 i = 0; i < args->info.action_count; i++) {
+		status_t error = perform_spawn_action(args->actions[i], userPaths);
+		while (error == B_INTERRUPTED
+			&& (atomic_get(&thread->flags) & THREAD_FLAGS_SIGNALS_PENDING)
+				!= 0) {
+			// The team has no signal handlers. So either this does not return,
+			// or the signal is ignored or has stopped us for a while.
+			handle_signals(thread);
+			error = perform_spawn_action(args->actions[i], userPaths);
+		}
+
+		if (error != B_OK)
+			return error;
+	}
+
+	return args->info.exec_error;
+}
+
+
+/*!	Entry function of the main thread of a team made by posix_spawn(). It takes
+	over the ownership of the spawn_args.
+*/
+static status_t
+spawned_team_thread_start(void* _args)
+{
+	Team* team = thread_get_current_thread()->team;
+	spawn_args* args = (spawn_args*)_args;
+
+	// If we are killed while a file action waits, prepare_spawned_team() does
+	// not return. The arguments go with the team then.
+	team_associate_data(args);
+	args->ReleaseReference();
+
+	status_t error = prepare_spawned_team(args);
+	struct team_arg* execArgs = args->exec_args;
+	if (error == B_OK)
+		args->exec_args = NULL;
+	team_dissociate_data(args);
+		// deletes them
+
+	if (error == B_OK)
+		exec_team_args(execArgs);
+			// only returns after an error, which it has noted
+	else
+		set_spawn_error(team, error);
+
+	team_init_exit_info_on_error(team);
+	thread_exit();
+		// does not return
+	return B_OK;
+}
+
+
+/*!	Creates a child of the current team, that is a copy of it.
+	If \a spawnArgs is given (posix_spawn()), the child gets no copy of the
+	memory, but executes another program right away, and this function returns
+	when it does, or fails when it can't. The arguments belong to the child
+	then, and \a spawnArgs is set to \c NULL.
+*/
 static thread_id
-fork_team(void)
+fork_team(spawn_args*& spawnArgs)
 {
 	Thread* parentThread = thread_get_current_thread();
 	Team* parentTeam = parentThread->team;
@@ -2337,6 +2541,10 @@ fork_team(void)
 	thread_id threadID;
 	status_t status;
 	bool teamLimitReached = false;
+	const bool spawn = spawnArgs != NULL;
+	struct team_loading_info loadingInfo;
+	ConditionVariableEntry loadingWaitEntry;
+	BReference<Team> loadingReference;
 
 	TRACE(("fork_team(): team %" B_PRId32 "\n", parentTeam->id));
 
@@ -2359,13 +2567,28 @@ fork_team(void)
 	if (team == NULL)
 		return B_NO_MEMORY;
 
+	if (spawn) {
+		loadingInfo.condition.Init(team, "posix_spawn");
+		loadingInfo.condition.Add(&loadingWaitEntry);
+		loadingInfo.result = B_OK;
+		loadingInfo.spawned = true;
+		loadingInfo.until_exec
+			= (spawnArgs->info.flags & SPAWN_WAIT_TILL_LOADED) == 0;
+		team->loading_info = &loadingInfo;
+
+		// As soon as the main thread exists, the team can be killed, and be
+		// gone before we have even resumed the thread.
+		loadingReference.SetTo(team);
+	}
+
 	parentTeam->LockTeamAndProcessGroup();
 	team->Lock();
 
 	team->SetName(parentTeam->Name());
 	team->SetArgs(parentTeam->Args());
 
-	team->commpage_address = parentTeam->commpage_address;
+	if (!spawn)
+		team->commpage_address = parentTeam->commpage_address;
 
 	// Inherit the parent's user/group.
 	inherit_parent_user_and_group(team, parentTeam);
@@ -2375,6 +2598,14 @@ fork_team(void)
 
 	// inherit signal handlers
 	team->InheritSignalActions(parentTeam);
+	if (spawn) {
+		// there will be no code for the handlers
+		team->ResetSignalsOnExec();
+		for (int i = 1; i <= MAX_SIGNAL_NUMBER; i++) {
+			if ((spawnArgs->info.default_signals & SIGNAL_TO_MASK(i)) != 0)
+				team->SignalActionFor(i).sa_handler = SIG_DFL;
+		}
+	}
 
 	team->Unlock();
 	parentTeam->UnlockTeamAndProcessGroup();
@@ -2383,10 +2614,13 @@ fork_team(void)
 	team->debug_info.flags |= atomic_get(&parentTeam->debug_info.flags)
 		& B_TEAM_DEBUG_INHERITED_FLAGS;
 
-	forkArgs = (arch_fork_arg*)malloc(sizeof(arch_fork_arg));
-	if (forkArgs == NULL) {
-		status = B_NO_MEMORY;
-		goto err1;
+	forkArgs = NULL;
+	if (!spawn) {
+		forkArgs = (arch_fork_arg*)malloc(sizeof(arch_fork_arg));
+		if (forkArgs == NULL) {
+			status = B_NO_MEMORY;
+			goto err1;
+		}
 	}
 
 	// create a new io_context for this team
@@ -2397,7 +2631,7 @@ fork_team(void)
 	}
 
 	// duplicate the realtime sem context
-	if (parentTeam->realtime_sem_context) {
+	if (!spawn && parentTeam->realtime_sem_context) {
 		team->realtime_sem_context = clone_realtime_sem_context(
 			parentTeam->realtime_sem_context);
 		if (team->realtime_sem_context == NULL) {
@@ -2411,6 +2645,14 @@ fork_team(void)
 		&team->address_space);
 	if (status < B_OK)
 		goto err3;
+
+	if (spawn) {
+		// The main thread needs a user_thread, and gets a small stack below.
+		status = create_team_user_data(team);
+		if (status != B_OK)
+			goto err4;
+		goto areasDone;
+	}
 
 	// Copy all areas of the team. The child must get them as they were at one
 	// time: were an area replaced by one that overlaps another we have copied
@@ -2464,6 +2706,7 @@ fork_team(void)
 	if (copy_images(parentTeam->id, team) != B_OK)
 		goto err5;
 
+areasDone:
 	// insert the team into its parent and the teams hash
 	parentTeam->LockTeamAndProcessGroup();
 	team->Lock();
@@ -2495,9 +2738,23 @@ fork_team(void)
 	{
 		ThreadCreationAttributes threadCreationAttributes(NULL,
 			parentThread->name, parentThread->priority, NULL, team->id, thread);
-		threadCreationAttributes.forkArgs = forkArgs;
-		threadCreationAttributes.flags |= THREAD_CREATION_FLAG_DEFER_SIGNALS;
-		threadCreationAttributes.signal_mask = thread->sig_block_mask;
+		if (spawn) {
+			threadCreationAttributes.kernelEntry = &spawned_team_thread_start;
+			threadCreationAttributes.kernelArgument = spawnArgs;
+			threadCreationAttributes.stack_size = MIN_USER_STACK_SIZE;
+			threadCreationAttributes.additional_stack_size
+				= spawnArgs->info.paths_size;
+			threadCreationAttributes.signal_mask = parentThread->sig_block_mask;
+			if ((spawnArgs->info.flags & SPAWN_SET_SIGNAL_MASK) != 0) {
+				threadCreationAttributes.signal_mask
+					= spawnArgs->info.signal_mask & BLOCKABLE_SIGNALS;
+			}
+		} else {
+			threadCreationAttributes.forkArgs = forkArgs;
+			threadCreationAttributes.flags
+				|= THREAD_CREATION_FLAG_DEFER_SIGNALS;
+			threadCreationAttributes.signal_mask = thread->sig_block_mask;
+		}
 		threadID = thread_create_thread(threadCreationAttributes, false);
 		if (threadID < 0) {
 			status = threadID;
@@ -2505,12 +2762,34 @@ fork_team(void)
 		}
 	}
 
+	if (spawn) {
+		spawnArgs = NULL;
+			// the thread has them now
+	}
+
 	// notify the debugger
-	user_debug_team_created(team->id);
+	user_debug_team_created(threadID);
 
 	T(TeamForked(threadID));
 
 	resume_thread(threadID);
+
+	if (spawn) {
+		// Opening a file can take forever. If this thread is killed meanwhile,
+		// the new team just goes on.
+		status = loadingWaitEntry.Wait(B_KILL_CAN_INTERRUPT);
+
+		// whoever has notified us may still use loadingInfo until he unlocks
+		team->Lock();
+		team->loading_info = NULL;
+		team->Unlock();
+
+		if (status == B_OK)
+			status = loadingInfo.result;
+		if (status != B_OK)
+			return status;
+	}
+
 	return threadID;
 
 err6:
@@ -3599,8 +3878,10 @@ team_delete_team(Team* team, port_id debuggerPort)
 	TeamLocker teamLocker(team);
 
 	if (team->loading_info != NULL) {
-		// there's indeed someone waiting
-		team->loading_info->result = B_ERROR;
+		// There's indeed someone waiting. Unless there was an error, what
+		// posix_spawn() has made was killed; wait() tells how.
+		if (!team->loading_info->spawned)
+			team->loading_info->result = B_ERROR;
 
 		// wake up the waiting thread
 		team->loading_info->condition.NotifyAll();
@@ -4350,7 +4631,153 @@ _user_fork(void)
 	if (team_restriction_denies(B_TEAM_RESTRICT_FORK, "fork()"))
 		return B_NOT_ALLOWED;
 
-	return fork_team();
+	spawn_args* noArgs = NULL;
+	return fork_team(noArgs);
+}
+
+
+static status_t
+copy_spawn_args(const spawn_team_info* userInfo, size_t infoSize,
+	spawn_args& args)
+{
+	args.actions = NULL;
+	args.paths = NULL;
+	args.exec_args = NULL;
+
+	spawn_team_info& info = args.info;
+	if (infoSize != sizeof(info))
+		return B_BAD_VALUE;
+	if (!IS_USER_ADDRESS(userInfo)
+		|| user_memcpy(&info, userInfo, sizeof(info)) != B_OK) {
+		return B_BAD_ADDRESS;
+	}
+
+	if ((info.flags & ~(SPAWN_SET_PROCESS_GROUP | SPAWN_NEW_SESSION
+				| SPAWN_SET_SIGNAL_MASK | SPAWN_WAIT_TILL_LOADED)) != 0
+		|| info.exec_error > B_OK || info.action_count > MAX_SPAWN_ACTIONS
+		|| info.paths_size > MAX_SPAWN_PATHS_SIZE) {
+		return B_BAD_VALUE;
+	}
+
+	// SIGKILL and the like always have their default action
+	info.default_signals &= BLOCKABLE_SIGNALS;
+
+	if (info.paths_size > 0) {
+		args.paths = (char*)malloc(info.paths_size);
+		if (args.paths == NULL)
+			return B_NO_MEMORY;
+		if (!IS_USER_ADDRESS(info.paths)
+			|| user_memcpy(args.paths, info.paths, info.paths_size) != B_OK) {
+			return B_BAD_ADDRESS;
+		}
+		if (args.paths[info.paths_size - 1] != '\0')
+			return B_BAD_VALUE;
+	}
+
+	if (info.action_count == 0)
+		return B_OK;
+
+	const size_t actionsSize = info.action_count * sizeof(spawn_file_action);
+	args.actions = (spawn_file_action*)malloc(actionsSize);
+	if (args.actions == NULL)
+		return B_NO_MEMORY;
+	if (!IS_USER_ADDRESS(info.actions)
+		|| user_memcpy(args.actions, info.actions, actionsSize) != B_OK) {
+		return B_BAD_ADDRESS;
+	}
+
+	for (uint32 i = 0; i < info.action_count; i++) {
+		const spawn_file_action& action = args.actions[i];
+		if (action.type > SPAWN_ACTION_FCHDIR)
+			return B_BAD_VALUE;
+		if ((action.type == SPAWN_ACTION_OPEN
+				|| action.type == SPAWN_ACTION_CHDIR)
+			&& action.path >= info.paths_size) {
+			return B_BAD_VALUE;
+		}
+		if (action.type != SPAWN_ACTION_CHDIR && action.fd < 0)
+			return B_BAD_VALUE;
+	}
+
+	return B_OK;
+}
+
+
+/*!	The system call of posix_spawn(). As long as it leaves \a _userTeam alone,
+	it has done nothing, and the caller may do the same with fork() and exec().
+	Otherwise it sets it to the ID of the new team, or to 0 if it fails.
+*/
+status_t
+_user_spawn_team(const char* userPath, const char* const* userFlatArgs,
+	size_t flatArgsSize, int32 argCount, int32 envCount,
+	const spawn_team_info* userInfo, size_t infoSize, team_id* _userTeam)
+{
+	// Which of them was meant to forbid this? Leave it to the calls it
+	// replaces.
+	if (team_restriction_denies(B_TEAM_RESTRICT_FORK, "posix_spawn()")
+		|| team_restriction_denies(B_TEAM_RESTRICT_EXEC, "posix_spawn()")
+		|| team_restriction_denies(B_TEAM_RESTRICT_LOAD_IMAGE,
+			"posix_spawn()")) {
+		return B_NOT_ALLOWED;
+	}
+
+	team_id team;
+	if (!IS_USER_ADDRESS(_userTeam)
+		|| user_memcpy(&team, _userTeam, sizeof(team)) != B_OK) {
+		return B_BAD_ADDRESS;
+	}
+
+	spawn_args* args = new(std::nothrow) spawn_args;
+	if (args == NULL)
+		return B_NO_MEMORY;
+	ObjectDeleter<spawn_args> argsDeleter(args);
+
+	status_t error = copy_spawn_args(userInfo, infoSize, *args);
+	if (error != B_OK)
+		return error;
+
+	if (args->info.exec_error == B_OK) {
+		if (argCount < 1)
+			return B_BAD_VALUE;
+
+		KPath path;
+		if (path.InitCheck() != B_OK)
+			return B_NO_MEMORY;
+		if (!IS_USER_ADDRESS(userPath))
+			return B_BAD_ADDRESS;
+		ssize_t length = user_strlcpy(path.LockBuffer(), userPath,
+			B_PATH_NAME_LENGTH);
+		path.UnlockBuffer();
+		if (length < 0)
+			return length;
+		if (length >= B_PATH_NAME_LENGTH)
+			return B_NAME_TOO_LONG;
+
+		char** flatArgs;
+		error = copy_user_process_args(userFlatArgs, flatArgsSize, argCount,
+			envCount, flatArgs);
+		if (error != B_OK)
+			return error;
+
+		error = create_team_arg(&args->exec_args, path.Path(), flatArgs,
+			_ALIGN(flatArgsSize), argCount, envCount, args->info.umask, -1, 0);
+		if (error != B_OK) {
+			args->exec_args = NULL;
+			free(flatArgs);
+			return error;
+		}
+	}
+
+	argsDeleter.Detach();
+	thread_id thread = fork_team(args);
+	delete args;
+		// still there, if there was an error before the thread was created
+
+	team = max_c(thread, 0);
+	if (user_memcpy(_userTeam, &team, sizeof(team)) != B_OK)
+		return B_BAD_ADDRESS;
+
+	return min_c(thread, B_OK);
 }
 
 

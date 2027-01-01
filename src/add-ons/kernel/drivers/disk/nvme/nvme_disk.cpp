@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <condition_variable.h>
 #include <AutoDeleter.h>
+#include <file_cache.h>
 #include <heap.h>
 #include <kernel.h>
 #include <smp.h>
@@ -212,6 +213,7 @@ struct nvme_disk_driver_info {
 	uint64					capacity;
 	uint32					block_size;
 	uint32					max_io_blocks;
+	int32					write_zeroes;
 	status_t				media_status;
 
 	DMAResource				dma_resource;
@@ -608,6 +610,7 @@ nvme_disk_init_device(void* _info, void** _cookie)
 		restrictions.high_address = nvme_dma_limit();
 #endif
 	info->max_io_blocks = cstat->max_xfer_size / nsstat.sector_size;
+	info->write_zeroes = (nsstat.flags & NVME_NS_WRITE_ZEROES_SUPPORTED) != 0;
 
 	// Up to 64 KiB per buffer, at most 2 MiB for 16 queue pairs.
 	err = info->dma_resource.Init(restrictions, B_PAGE_SIZE, buffers, buffers,
@@ -1310,7 +1313,7 @@ prepare_sync_command(nvme_io_request* request)
 */
 static int
 submit_command(nvme_disk_driver_info* info, qpair_info* qpinfo,
-	nvme_io_request* request)
+	nvme_io_request* request, bool writeZeroes = false)
 {
 	request->qpair = qpinfo;
 	for (int32 attempt = 0;; attempt++) {
@@ -1318,7 +1321,11 @@ submit_command(nvme_disk_driver_info* info, qpair_info* qpinfo,
 			atomic_add(&qpinfo->async_outstanding, 1);
 		command_submitted(qpinfo);
 		int ret;
-		if (request->write) {
+		if (writeZeroes) {
+			ret = nvme_ns_write_zeroes(info->ns, qpinfo->qpair,
+				request->lba_start, request->lba_count,
+				(nvme_cmd_cb)io_finished_callback, request, 0);
+		} else if (request->write) {
 			ret = nvme_ns_writev(info->ns, qpinfo->qpair, request->lba_start,
 				request->lba_count, (nvme_cmd_cb)io_finished_callback, request,
 				0, (nvme_req_reset_sgl_cb)ior_reset_sgl,
@@ -1422,7 +1429,8 @@ ior_next_sge(nvme_io_request* request, uint64_t* address, uint32_t* length)
 
 //! One command, waited for.
 static status_t
-do_nvme_io_request(nvme_disk_driver_info* info, nvme_io_request* request)
+do_nvme_io_request(nvme_disk_driver_info* info, nvme_io_request* request,
+	bool writeZeroes = false)
 {
 	ReadLocker suspendLocker(info->suspend_lock);
 	request->status = EINPROGRESS;
@@ -1430,7 +1438,7 @@ do_nvme_io_request(nvme_disk_driver_info* info, nvme_io_request* request)
 	prepare_sync_command(request);
 
 	qpair_info* qpinfo = get_qpair(info);
-	int ret = submit_command(info, qpinfo, request);
+	int ret = submit_command(info, qpinfo, request, writeZeroes);
 	if (ret != 0) {
 		TRACE_ERROR("attempt to queue %s I/O at LBA %" B_PRIdOFF " of %" B_PRIuSIZE
 			" blocks failed!\n", request->write ? "write" : "read",
@@ -1738,6 +1746,29 @@ do_io(nvme_disk_handle* handle, io_request* request, bool waited)
 	memset(&nvme_request, 0, sizeof(nvme_io_request));
 
 	nvme_request.write = request->IsWrite();
+
+	// The file cache fills gaps in chunks of at most 128 KiB. Only use
+	// Write Zeroes for a single whole-block command. On failure leave the
+	// original request intact for the ordinary data transfer below.
+	nvme_disk_driver_info* info = handle->info;
+	if (nvme_request.write && request->Buffer()->IsPhysical()
+		&& atomic_get(&info->write_zeroes) != 0
+		&& request->Offset() % info->block_size == 0
+		&& request->Length() % info->block_size == 0
+		&& request->Length() / info->block_size <= min_c(info->max_io_blocks, 65536U)
+		&& file_cache_is_zero_write(request)) {
+		nvme_request.lba_start = request->Offset() / info->block_size;
+		nvme_request.lba_count = request->Length() / info->block_size;
+		ReadLocker locker(info->rounded_write_lock);
+		status_t status = do_nvme_io_request(info, &nvme_request, true);
+		locker.Unlock();
+		if (status == B_OK) {
+			request->SetTransferredBytes(false, request->Length());
+			request->SetStatusAndNotify(B_OK);
+			return B_OK;
+		}
+		atomic_set(&info->write_zeroes, 0);
+	}
 
 	physical_entry* vtophys = NULL;
 	MemoryDeleter vtophysDeleter;

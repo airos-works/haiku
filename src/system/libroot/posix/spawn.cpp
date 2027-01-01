@@ -7,7 +7,9 @@
 #include <spawn.h>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,7 +17,9 @@
 
 #include <libroot_private.h>
 #include <signal_defs.h>
+#include <spawn_defs.h>
 #include <syscalls.h>
+#include <umask.h>
 
 
 enum action_type {
@@ -105,6 +109,7 @@ posix_spawn_file_actions_destroy(posix_spawn_file_actions_t *_actions)
 			free(action->action.chdir_action.path);
 	}
 
+	free(actions->actions);
 	free(actions);
 
 	return 0;
@@ -177,7 +182,8 @@ posix_spawn_file_actions_adddup2(posix_spawn_file_actions_t *_actions,
 	if (actions == NULL)
 		return EINVAL;
 
-	if (fildes < 0 || fildes >= sysconf(_SC_OPEN_MAX))
+	const long maxFDs = sysconf(_SC_OPEN_MAX);
+	if (fildes < 0 || fildes >= maxFDs || newfildes < 0 || newfildes >= maxFDs)
 		return EBADF;
 
 	if (actions->count == actions->size
@@ -459,7 +465,8 @@ process_file_actions(const posix_spawn_file_actions_t *_actions, int *errfd)
 	for (int i = 0; i < actions->count; i++) {
 		struct _file_action *action = &actions->actions[i];
 
-		if (action->fd == *errfd) {
+		if (action->fd == *errfd || (action->type == file_action_dup2
+				&& action->action.dup2_action.srcfd == *errfd)) {
 			int newfd = dup(action->fd);
 			if (newfd == -1)
 				return errno;
@@ -469,22 +476,31 @@ process_file_actions(const posix_spawn_file_actions_t *_actions, int *errfd)
 		}
 
 		if (action->type == file_action_close) {
-			if (close(action->fd) != 0)
-				return errno;
+			// not an error, if it is not open
+			close(action->fd);
 		} else if (action->type == file_action_open) {
-			int fd = open(action->action.open_action.path,
-				action->action.open_action.oflag,
-				action->action.open_action.mode);
+			// what was open there is closed first (POSIX)
+			close(action->fd);
+
+			const int flags = action->action.open_action.oflag;
+			int fd;
+			do {
+				fd = open(action->action.open_action.path, flags,
+					action->action.open_action.mode);
+			} while (fd == -1 && errno == EINTR);
 			if (fd == -1)
 				return errno;
 			if (fd != action->fd) {
-				if (dup2(fd, action->fd) == -1)
+				if (dup3(fd, action->fd, flags & (O_CLOEXEC | O_CLOFORK)) == -1)
 					return errno;
-				if (close(fd) != 0)
-					return errno;
+				close(fd);
 			}
 		} else if (action->type == file_action_dup2) {
-			if (dup2(action->action.dup2_action.srcfd, action->fd) == -1)
+			if (action->action.dup2_action.srcfd == action->fd) {
+				// dup2() would do nothing, but here the program shall get it
+				if (fcntl(action->fd, F_SETFD, 0) != 0)
+					return errno;
+			} else if (dup2(action->action.dup2_action.srcfd, action->fd) == -1)
 				return errno;
 		} else if (action->type == file_action_chdir) {
 			if (chdir(action->action.chdir_action.path) == -1)
@@ -522,12 +538,8 @@ spawn_using_fork(pid_t *_pid, const char *path,
 	int fds[2];
 	pid_t pid;
 
-	if (pipe(fds) != 0)
+	if (pipe2(fds, O_CLOEXEC) != 0)
 		return errno;
-	if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0
-		|| fcntl(fds[1], F_SETFD, FD_CLOEXEC) != 0) {
-		goto fail;
-	}
 	pid = vfork();
 	if (pid == -1)
 		goto fail;
@@ -585,7 +597,7 @@ spawn_using_load_image(pid_t *_pid, const char *_path,
 		path = _path;
 	} else {
 		char* buffer = (char*)alloca(B_PATH_NAME_LENGTH);
-		status_t status = __look_up_in_path(_path, buffer);
+		status_t status = __look_up_in_path(_path, NULL, buffer);
 		if (status != B_OK)
 			return status;
 		path = buffer;
@@ -601,8 +613,260 @@ spawn_using_load_image(pid_t *_pid, const char *_path,
 	if (thread < 0)
 		return thread;
 
-	*_pid = thread;
+	if (_pid != NULL)
+		*_pid = thread;
 	return resume_thread(thread);
+}
+
+
+/*!	Finds out in which directory the program will be executed.
+	\return \c false, if that cannot be told in advance. Otherwise \a buffer is
+		what this team has to prepend to a relative path, or empty.
+*/
+static bool
+get_spawn_directory(const struct _posix_spawn_file_actions* actions,
+	char* buffer, size_t bufferSize)
+{
+	bool known = true;
+	buffer[0] = '\0';
+
+	for (int i = 0; actions != NULL && i < actions->count; i++) {
+		const struct _file_action* action = &actions->actions[i];
+		if (action->type == file_action_fchdir) {
+			known = false;
+		} else if (action->type == file_action_chdir) {
+			const char* path = action->action.chdir_action.path;
+			if (path[0] == '/') {
+				known = true;
+				buffer[0] = '\0';
+			} else if (buffer[0] != '\0'
+				&& strlcat(buffer, "/", bufferSize) >= bufferSize) {
+				return false;
+			}
+			if (strlcat(buffer, path, bufferSize) >= bufferSize)
+				return false;
+		}
+	}
+
+	return known;
+}
+
+
+/*!	Copies the actions into the form the kernel wants.
+	\return \c false, if there is no memory, or if there are too many of them.
+*/
+static bool
+copy_file_actions(const struct _posix_spawn_file_actions* actions,
+	struct spawn_team_info& info)
+{
+	if (actions == NULL || actions->count == 0)
+		return true;
+
+	size_t pathsSize = 0;
+	for (int i = 0; i < actions->count; i++) {
+		const struct _file_action* action = &actions->actions[i];
+		if (action->type == file_action_open)
+			pathsSize += strlen(action->action.open_action.path) + 1;
+		else if (action->type == file_action_chdir)
+			pathsSize += strlen(action->action.chdir_action.path) + 1;
+	}
+
+	if (actions->count > MAX_SPAWN_ACTIONS || pathsSize > MAX_SPAWN_PATHS_SIZE)
+		return false;
+
+	const size_t actionsSize
+		= actions->count * sizeof(struct spawn_file_action);
+	struct spawn_file_action* target
+		= (struct spawn_file_action*)calloc(1, actionsSize + pathsSize);
+	if (target == NULL)
+		return false;
+	char* paths = (char*)target + actionsSize;
+
+	info.action_count = actions->count;
+	info.actions = target;
+	info.paths = paths;
+
+	for (int i = 0; i < actions->count; i++, target++) {
+		const struct _file_action* action = &actions->actions[i];
+		const char* path = NULL;
+		target->fd = action->fd;
+
+		switch (action->type) {
+			case file_action_open:
+				target->type = SPAWN_ACTION_OPEN;
+				target->open_mode = action->action.open_action.oflag;
+				target->permissions
+					= action->action.open_action.mode & ~__gUmask;
+				path = action->action.open_action.path;
+				break;
+			case file_action_close:
+				target->type = SPAWN_ACTION_CLOSE;
+				break;
+			case file_action_dup2:
+				target->type = SPAWN_ACTION_DUP2;
+				target->source_fd = action->action.dup2_action.srcfd;
+				break;
+			case file_action_chdir:
+				target->type = SPAWN_ACTION_CHDIR;
+				path = action->action.chdir_action.path;
+				break;
+			case file_action_fchdir:
+				target->type = SPAWN_ACTION_FCHDIR;
+				break;
+		}
+
+		if (path != NULL) {
+			target->path = info.paths_size;
+			strcpy(paths + info.paths_size, path);
+			info.paths_size += strlen(path) + 1;
+		}
+	}
+
+	return true;
+}
+
+
+/*!	Copies \c environ, as another thread may change it any time. */
+static char**
+copy_environ()
+{
+	__env_before_fork();
+
+	size_t count = 0;
+	size_t size = sizeof(char*);
+	while (environ != NULL && environ[count] != NULL)
+		size += sizeof(char*) + strlen(environ[count++]) + 1;
+
+	char** copy = (char**)malloc(size);
+	if (copy != NULL) {
+		char* string = (char*)(copy + count + 1);
+		for (size_t i = 0; i < count; i++) {
+			copy[i] = string;
+			string = stpcpy(string, environ[i]) + 1;
+		}
+		copy[count] = NULL;
+	}
+
+	__env_after_fork_parent();
+	return copy;
+}
+
+
+/*!	Has the kernel do everything, without a copy of this team's memory, which
+	the threads of this team would have to pay for: they get a page fault for
+	each page they write to after a fork().
+	\return \c false, if nothing was done, as this can't be done in this way.
+*/
+static bool
+spawn_using_kernel(pid_t* _pid, const char* path,
+	const struct _posix_spawn_file_actions* actions,
+	const struct _posix_spawnattr* attributes, char* const argv[],
+	char* const envp[], bool envpath, int& _error)
+{
+	const int flags = attributes != NULL ? attributes->flags : 0;
+	const bool hasActions = actions != NULL && actions->count > 0;
+
+	if (path == NULL || argv == NULL)
+		return false;
+
+	// The checks below are made with our IDs and our files.
+	if ((flags & POSIX_SPAWN_RESETIDS) != 0
+		&& (geteuid() != getuid() || getegid() != getgid())) {
+		return false;
+	}
+	if (hasActions && strncmp(path, "/dev/", 5) == 0)
+		return false;
+
+	const bool searchPath = envpath && strchr(path, '/') == NULL;
+	char directoryBuffer[B_PATH_NAME_LENGTH];
+	const char* directory = NULL;
+	if (path[0] != '/') {
+		if (!get_spawn_directory(actions, directoryBuffer,
+				sizeof(directoryBuffer))) {
+			return false;
+		}
+		if (directoryBuffer[0] != '\0') {
+			directory = directoryBuffer;
+			if (!searchPath && strchr(path, '/') == NULL)
+				return false;
+		}
+	}
+
+	struct spawn_team_info info;
+	memset(&info, 0, sizeof(info));
+	info.umask = __gUmask;
+	if ((flags & POSIX_SPAWN_SETSIGMASK) != 0) {
+		info.flags |= SPAWN_SET_SIGNAL_MASK;
+		info.signal_mask = attributes->sigmask;
+	}
+	if ((flags & POSIX_SPAWN_SETSIGDEF) != 0)
+		info.default_signals = attributes->sigdefault;
+	if ((flags & POSIX_SPAWN_SETSID) != 0)
+		info.flags |= SPAWN_NEW_SESSION;
+	if ((flags & POSIX_SPAWN_SETPGROUP) != 0) {
+		info.flags |= SPAWN_SET_PROCESS_GROUP;
+		info.process_group = attributes->pgroup;
+	}
+	if (!hasActions && flags == 0) {
+		// The caller also gets to know when a library is missing.
+		info.flags |= SPAWN_WAIT_TILL_LOADED;
+	}
+
+	// look for the program
+	struct prepared_exec prepared;
+	memset(&prepared, 0, offsetof(struct prepared_exec, invoker));
+	status_t status = B_OK;
+	char pathBuffer[B_PATH_NAME_LENGTH];
+	if (searchPath) {
+		status = __look_up_in_path(path, directory, pathBuffer);
+		path = pathBuffer;
+	}
+
+	if (status == B_OK) {
+		char** environment = NULL;
+		if (envp == NULL || envp == environ) {
+			environment = copy_environ();
+			if (environment == NULL)
+				return false;
+			envp = environment;
+		}
+
+		status = __prepare_exec(path, directory, argv, envp, envpath,
+			&prepared);
+		free(environment);
+	}
+
+	if (status != B_OK) {
+		if (!hasActions) {
+			_error = status;
+			return true;
+		}
+
+		// One of the actions may fail, or create a file, before the program is
+		// executed.
+		info.exec_error = status;
+	}
+
+	team_id team = -1;
+	if (copy_file_actions(actions, info)) {
+		status = _kern_spawn_team(prepared.path, prepared.flat_args,
+			prepared.flat_args_size, prepared.arg_count, prepared.env_count,
+			&info, sizeof(info), &team);
+	}
+
+	free((void*)info.actions);
+	free(prepared.flat_args);
+
+	if (team < 0)
+		return false;
+
+	if (team > 0) {
+		status = B_OK;
+		if (_pid != NULL)
+			*_pid = team;
+	}
+	_error = status;
+	return true;
 }
 
 
@@ -612,6 +876,12 @@ do_posix_spawn(pid_t *_pid, const char *path,
 	const posix_spawnattr_t *attrp, char *const argv[], char *const envp[],
 	bool envpath)
 {
+	int error;
+	if (spawn_using_kernel(_pid, path, actions != NULL ? *actions : NULL,
+			attrp != NULL ? *attrp : NULL, argv, envp, envpath, error)) {
+		return error;
+	}
+
 	if ((actions == NULL || (*actions)->count == 0)
 			&& (attrp == NULL || (*attrp)->flags == 0)) {
 		return spawn_using_load_image(_pid, path, argv, envp, envpath);

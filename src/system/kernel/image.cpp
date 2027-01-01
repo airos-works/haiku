@@ -395,7 +395,16 @@ notify_loading_app(status_t result, bool suspend)
 	if (team->loading_info != NULL) {
 		// there's indeed someone waiting
 
-		thread_prepare_suspend();
+		// (what posix_spawn() has made just goes on)
+		if (team->loading_info->spawned) {
+			if (result != B_OK) {
+				// The parent gets this when we are gone.
+				team->loading_info->result = result;
+				return;
+			}
+			suspend = false;
+		} else
+			thread_prepare_suspend();
 
 		// From here on until we are resumed, the death of our parent would
 		// leave us suspended for good: have it take us along.

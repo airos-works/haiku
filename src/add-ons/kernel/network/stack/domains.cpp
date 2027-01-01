@@ -156,6 +156,7 @@ unregister_domain(net_domain* _domain)
 	MutexLocker locker(sDomainLock);
 
 	sDomains.Remove(domain);
+	clear_datagram_routes(domain);
 
 	recursive_lock_destroy(&domain->lock);
 	delete domain;

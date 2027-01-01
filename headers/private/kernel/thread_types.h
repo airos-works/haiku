@@ -135,6 +135,11 @@ typedef AVLTree<ThreadDeathEntryTreeDefinition> ThreadDeathEntryTree;
 struct team_loading_info {
 	ConditionVariable	condition;
 	status_t			result;		// the result of the loading
+	bool				spawned;	// by posix_spawn(): the main thread is not
+									// to be suspended after loading, and a
+									// team that failed leaves no trace
+	bool				until_exec;	// done when the program is executed, and not
+									// when it is loaded
 };
 
 struct team_watcher {

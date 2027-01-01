@@ -740,6 +740,9 @@ thread_hit_debug_event_internal(debug_debugger_message event,
 
 					// prepare the message
 					debug_nub_get_cpu_state_reply replyMessage;
+					memset(&replyMessage, 0, sizeof(replyMessage));
+						// posix_spawn(): the thread may not have been in
+						// userland yet
 					replyMessage.error = B_OK;
 					replyMessage.message = event;
 					arch_get_debug_cpu_state(&replyMessage.cpu_state);

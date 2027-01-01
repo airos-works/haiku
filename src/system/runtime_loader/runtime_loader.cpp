@@ -265,7 +265,7 @@ try_open_executable(const char *dir, int dirLength, const char *name,
 		destination[length] = '\0';
 	}
 
-	return _kern_open(AT_FDCWD, path, O_RDONLY, 0);
+	return _kern_open(AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0);
 }
 
 
@@ -321,7 +321,7 @@ open_executable(char *name, image_type type, const char *rpath, const char* runp
 
 	if (strchr(name, '/')) {
 		// the name already contains a path, we don't have to search for it
-		fd = _kern_open(AT_FDCWD, name, O_RDONLY, 0);
+		fd = _kern_open(AT_FDCWD, name, O_RDONLY | O_CLOEXEC, 0);
 		if (fd >= 0 || type == B_APP_IMAGE)
 			return fd;
 
@@ -418,7 +418,8 @@ test_executable(const char *name, char *invoker)
 	if (name == NULL)
 		return B_BAD_VALUE;
 
-	strlcpy(path, name, sizeof(path));
+	if (strlcpy(path, name, sizeof(path)) >= sizeof(path))
+		return B_NAME_TOO_LONG;
 
 	fd = open_executable(path, B_APP_IMAGE, NULL, NULL, NULL, NULL, NULL);
 	if (fd < B_OK)
@@ -711,7 +712,7 @@ get_executable_architecture(int fd, const char** _architecture)
 status_t
 get_executable_architecture(const char* path, const char** _architecture)
 {
-	int fd = _kern_open(AT_FDCWD, path, O_RDONLY, 0);
+	int fd = _kern_open(AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0);
 	if (fd < 0)
 		return fd;
 
