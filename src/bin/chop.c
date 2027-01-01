@@ -39,6 +39,7 @@
 // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~
 
 #include <OS.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -60,7 +61,7 @@ void usage     (void);
 #define BLOCKSIZE 64 * 1024        // file data is read in BLOCKSIZE blocks
 static char Block[BLOCKSIZE];      // and stored in the global Block array
 
-static int KBytesPerChunk = 1400;  // determines size of output files
+static off_t KBytesPerChunk = 1400;  // determines size of output files
 
 
 void
@@ -76,46 +77,30 @@ usage()
 int
 main(int argc, char *argv[])
 {
-	char *arg = NULL;
-	char *first;
-	
-	if ((argc < 2) || (argc > 4)) {
+	const char* number = NULL;
+	if (argc == 2 && strcmp(argv[1], "--help") == 0) {
 		usage();
 		return 0;
 	}
-	
-	first = *++argv;
-	
-	if (strcmp(first, "--help") == 0) {
+	if (argc == 4 && strcmp(argv[1], "-n") == 0)
+		number = argv[2];
+	else if (argc != 2 || strcmp(argv[1], "-n") == 0) {
 		usage();
-		return 0;
+		return 1;
 	}
-	
-	if (strcmp(first, "-n") == 0) {
-		if (--argc > 1) {
-			char *num = *++argv;
-			
-			if (!isdigit(*num))
-				printf("-n option needs a numeric argument\n");
-			else {
-				int b = atoi(num);
-				KBytesPerChunk = (b < 1 ? 1 : b);
-				
-				if (--argc > 1)
-					arg = *++argv;
-				else
-					printf("no file specified\n");
-			}
+
+	if (number != NULL) {
+		char* end;
+		errno = 0;
+		KBytesPerChunk = strtoll(number, &end, 10);
+		if (!isdigit((unsigned char)*number) || *end != '\0' || errno != 0
+			|| KBytesPerChunk < 1 || KBytesPerChunk > INT64_MAX / 1024) {
+			fprintf(stderr, "Invalid chunk size: %s\n", number);
+			return 1;
 		}
-		else
-			printf("-n option needs a numeric argument\n");
 	}
-	else
-		arg = first;
-	
-	if (arg)
-		do_chop(arg);
-	
+
+	do_chop(argv[argc - 1]);
 	putchar ('\n');
 	return 0;
 }
@@ -173,7 +158,7 @@ chop_file(int fdin, char *fname, off_t fsize)
 
 	ssize_t got;                 // size of the current data block -- i.e. from the last read()
 	ssize_t put;                 // number of bytes just written   -- i.e. from the last write()
-	ssize_t needed;              // how many bytes we can safely write to the current output file
+	off_t   needed;              // how many bytes we can safely write to the current output file
 	ssize_t avail;               // how many bytes we can safely grab from the current data block
 	off_t   curr_written = 0;    // number of bytes written to the current output file
 	off_t   total_written = 0;   // total bytes written out to all output files
@@ -181,7 +166,7 @@ chop_file(int fdin, char *fname, off_t fsize)
 	char *beg = Block;  // pointer to the beginning of the block data to be written out
 	char *end = Block;  // end of the current block (init to beginning to force first block read)
 
-	printf("Chopping up %s into %d kbyte chunks\n", fname, KBytesPerChunk);
+	printf("Chopping up %s into %" B_PRIdOFF " kbyte chunks\n", fname, KBytesPerChunk);
 
 	while (total_written < fsize) {
 		if (beg >= end) {
