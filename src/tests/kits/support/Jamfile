@@ -52,5 +52,6 @@ UnitTestLib libsupporttest.so
 UsePrivateHeaders support ;
 
 SimpleTest compression_test : compression_test.cpp : be [ TargetLibsupc++ ] ;
+SimpleTest support_checks : support_checks.cpp : be [ TargetLibsupc++ ] ;
 
 SubInclude HAIKU_TOP src tests kits support remoteobjectdef ;
