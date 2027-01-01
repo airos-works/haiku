@@ -1119,6 +1119,12 @@ thread_create_thread(const ThreadCreationAttributes& attributes, bool kernel)
 	if (team->state >= TEAM_STATE_SHUTDOWN)
 		return B_BAD_TEAM_ID;
 
+	// The first thread becomes the main thread. A new team is visible a moment
+	// before it has one: then only the function that makes the team, which
+	// brings its own thread object, may add a thread, not a debugger.
+	if (team->main_thread == NULL && attributes.thread == NULL)
+		return B_BAD_TEAM_ID;
+
 	bool debugNewThread = false;
 	if (!kernel) {
 		// ensure there's a user_mutex_context, if this isn't the main thread
@@ -2321,13 +2327,20 @@ thread_exit(void)
 			death = team->job_control_entry;
 			team->job_control_entry = NULL;
 
+			// If posix_spawn() is going to return an error, and no team ID,
+			// this child has never been there for the parent.
+			const bool leaveNoTrace = team_spawn_has_failed(team);
+
 			if (death != NULL) {
 				death->InitDeadState();
 
 				// team_set_job_control_state() already moved our entry
 				// into the parent's list. We just check the soft limit of
 				// death entries.
-				if (parent->dead_children.count > MAX_DEAD_CHILDREN) {
+				if (leaveNoTrace) {
+					parent->dead_children.entries.Remove(death);
+					parent->dead_children.count--;
+				} else if (parent->dead_children.count > MAX_DEAD_CHILDREN) {
 					death = parent->dead_children.entries.RemoveHead();
 					parent->dead_children.count--;
 				} else
@@ -2364,7 +2377,8 @@ thread_exit(void)
 				childSignal.SetStatus(team->exit.signal);
 				childSignal.SetSendingUser(team->exit.signaling_user);
 			}
-			send_signal_to_team(parent, childSignal, B_DO_NOT_RESCHEDULE);
+			if (!leaveNoTrace)
+				send_signal_to_team(parent, childSignal, B_DO_NOT_RESCHEDULE);
 
 			// also unlock the parent
 			parent->Unlock();

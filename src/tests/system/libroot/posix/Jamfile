@@ -1,6 +1,7 @@
 SubDir HAIKU_TOP src tests system libroot posix ;
 
-UsePrivateHeaders libroot system ;
+UsePrivateHeaders libroot ;
+UsePrivateSystemHeaders ;
 
 # for syslog_long_message_test (the syslog daemon's port and message)
 UsePrivateHeaders app [ FDirName syslog_daemon ] ;
@@ -93,6 +94,11 @@ SourceHdrs pthread_mutex_contention_test.cpp
 	: [ FDirName $(HAIKU_TOP) headers private shared ] ;
 SimpleTest pthread_mutex_contention_test : pthread_mutex_contention_test.cpp ;
 SimpleTest posix_spawn_test : posix_spawn_test.cpp ;
+SimpleTest posix_spawn_compare_test : posix_spawn_compare_test.cpp
+	: [ TargetLibstdc++ ] ;
+SimpleTest posix_spawn_cost_test : posix_spawn_cost_test.cpp ;
+SimpleTest posix_spawn_killed_test : posix_spawn_killed_test.cpp ;
+SimpleTest posix_spawn_stress_test : posix_spawn_stress_test.cpp ;
 SimpleTest posix_spawn_threads_test : posix_spawn_threads_test.c ;
 SimpleTest posix_spawn_redir_test : posix_spawn_redir_test.c ;
 SimpleTest posix_spawn_redir_err : posix_spawn_redir_err.c ;

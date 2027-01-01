@@ -40,6 +40,7 @@ union semun;
 struct sigaction;
 struct signal_frame_data;
 struct stat;
+struct spawn_team_info;
 struct system_profiler_parameters;
 struct team_restrictions;
 struct user_timer_info;
@@ -663,6 +664,15 @@ extern status_t		_kern_restrict_team(
 						size_t size);
 extern status_t		_kern_get_team_restrictions(team_id team,
 						uint32* _flags);
+
+/* posix_spawn() (spawn_defs.h). _team must be -1. If it still is after the call,
+   then nothing was done, and fork() and exec() are to be used: the kernel does
+   not know the call, or it does not do this. */
+extern status_t		_kern_spawn_team(const char* path,
+						const char* const* flatArgs, size_t flatArgsSize,
+						int32 argCount, int32 envCount,
+						const struct spawn_team_info* info, size_t infoSize,
+						team_id* _team);
 
 
 // The end mark for gensyscallinfos.

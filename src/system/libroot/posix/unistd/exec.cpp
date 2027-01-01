@@ -52,14 +52,43 @@ copy_arguments(va_list list, const char** args, const char* arg)
 }
 
 
-static int
-do_exec(const char* path, char* const args[], char* const environment[],
-	bool useDefaultInterpreter)
+/*!	Makes a path a thread with another current working \a directory would use one
+	that is right for this one.
+*/
+static const char*
+path_from_directory(const char* directory, const char* path, char* buffer,
+	size_t bufferSize)
 {
-	if (path == NULL || args == NULL) {
-		__set_errno(B_BAD_VALUE);
-		return -1;
+	// (Without a slash, the runtime loader searches the path in PATH.)
+	if (directory == NULL || path[0] == '/' || strchr(path, '/') == NULL)
+		return path;
+
+	if (snprintf(buffer, bufferSize, "%s/%s", directory, path)
+			>= (int)bufferSize) {
+		return NULL;
 	}
+	return buffer;
+}
+
+
+/*!	Does everything for exec() that is not done by the kernel: checks whether
+	\a path can be executed, finds the interpreter of a script, and flattens the
+	arguments and the environment.
+
+	If the program will be executed in another \a directory than the current
+	one (posix_spawn()), \a path may be relative to that.
+
+	The caller has to free() \c flat_args.
+*/
+status_t
+__prepare_exec(const char* path, const char* directory, char* const args[],
+	char* const environment[], bool useDefaultInterpreter,
+	struct prepared_exec* prepared)
+{
+	prepared->flat_args = NULL;
+
+	if (path == NULL || args == NULL)
+		return B_BAD_VALUE;
 
 	// Count argument/environment list entries here, we don't want
 	// to do this in the kernel
@@ -77,49 +106,70 @@ do_exec(const char* path, char* const args[], char* const environment[],
 
 	if (argCount == 0) {
 		// we need some more info on what to do...
-		__set_errno(B_BAD_VALUE);
-		return -1;
+		return B_BAD_VALUE;
 	}
 
+	char buffer[B_PATH_NAME_LENGTH];
+	const char* localPath = path_from_directory(directory, path, buffer,
+		sizeof(buffer));
+	if (localPath == NULL)
+		return B_NAME_TOO_LONG;
+
 	// Test validity of executable + support for scripts
-	char invoker[B_FILE_NAME_LENGTH];
-	status_t status = __test_executable(path, invoker);
+	char* invoker = prepared->invoker;
+	status_t status = __test_executable(localPath, invoker);
 	if (status < B_OK) {
-		if (status == B_NOT_AN_EXECUTABLE && useDefaultInterpreter) {
+		if (status == B_NOT_AN_EXECUTABLE && useDefaultInterpreter)
 			strcpy(invoker, "/bin/sh");
-			status = B_OK;
-		} else {
-			__set_errno(status);
-			return -1;
-		}
+		else
+			return status;
 	}
 
 	char** newArgs = NULL;
 	if (invoker[0] != '\0') {
 		status = __parse_invoke_line(invoker, &newArgs, &args, &argCount, path);
-		if (status < B_OK) {
-			__set_errno(status);
-			return -1;
-		}
+		if (status < B_OK)
+			return status;
 
 		path = newArgs[0];
+		localPath = path_from_directory(directory, path, buffer,
+			sizeof(buffer));
 	}
 
-	char** flatArgs = NULL;
-	size_t flatArgsSize;
-	status = __flatten_process_args(newArgs ? newArgs : args, argCount,
-		environment, &envCount, path, &flatArgs, &flatArgsSize);
-
-	if (status == B_OK) {
-		__set_errno(_kern_exec(path, flatArgs, flatArgsSize, argCount, envCount,
-			__gUmask));
-			// if this call returns, something definitely went wrong
-
-		free(flatArgs);
-	} else
-		__set_errno(status);
+	status = localPath != NULL
+		? __flatten_process_args(newArgs ? newArgs : args, argCount,
+			environment, &envCount, localPath, &prepared->flat_args,
+			&prepared->flat_args_size)
+		: B_NAME_TOO_LONG;
 
 	free(newArgs);
+
+	prepared->path = path;
+		// the caller's, or in invoker
+	prepared->arg_count = argCount;
+	prepared->env_count = envCount;
+	return status;
+}
+
+
+static int
+do_exec(const char* path, char* const args[], char* const environment[],
+	bool useDefaultInterpreter)
+{
+	struct prepared_exec prepared;
+	status_t status = __prepare_exec(path, NULL, args, environment,
+		useDefaultInterpreter, &prepared);
+
+	if (status == B_OK) {
+		status = _kern_exec(prepared.path, prepared.flat_args,
+			prepared.flat_args_size, prepared.arg_count, prepared.env_count,
+			__gUmask);
+			// if this call returns, something definitely went wrong
+
+		free(prepared.flat_args);
+	}
+
+	__set_errno(status);
 	return -1;
 }
 
@@ -158,7 +208,7 @@ execvpe(const char* file, char* const argv[], char* const environment[])
 	// file is just a leaf name, so we have to look it up in the path
 
 	char path[B_PATH_NAME_LENGTH];
-	status_t status = __look_up_in_path(file, path);
+	status_t status = __look_up_in_path(file, NULL, path);
 	if (status != B_OK) {
 		__set_errno(status);
 		return -1;

@@ -9,6 +9,9 @@
 #include <thread_types.h>
 
 
+struct spawn_team_info;
+
+
 // team notifications
 #define TEAM_MONITOR	'_Tm_'
 #define TEAM_ADDED		0x01
@@ -38,6 +41,7 @@ int user_team_get_arg_count(void);
 struct job_control_entry* team_get_death_entry(Team *team,
 			thread_id child, bool* _deleteEntry);
 void team_init_exit_info_on_error(Team* team);
+bool team_spawn_has_failed(Team* team);
 bool team_is_valid(team_id id);
 Team *team_get_team_struct_locked(team_id id);
 int32 team_max_teams(void);
@@ -65,6 +69,9 @@ bool team_associate_data(AssociatedData* data);
 bool team_dissociate_data(AssociatedData* data);
 
 // used in syscalls.c
+status_t _user_spawn_team(const char* path, const char* const* flatArgs,
+			size_t flatArgsSize, int32 argCount, int32 envCount,
+			const struct spawn_team_info* info, size_t infoSize, team_id* _team);
 thread_id _user_load_image(const char* const* flatArgs, size_t flatArgsSize,
 			int32 argCount, int32 envCount, int32 priority, uint32 flags,
 			port_id errorPort, uint32 errorToken);

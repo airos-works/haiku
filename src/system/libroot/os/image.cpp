@@ -6,6 +6,7 @@
 #include <image.h>
 #include <image_private.h>
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -43,7 +44,7 @@ struct EnvironmentFilter {
 
 	void Init(const char* path, const char* const* env, size_t envCount)
 	{
-		FileDescriptorCloser fd(open(path, O_RDONLY));
+		FileDescriptorCloser fd(open(path, O_RDONLY | O_CLOEXEC));
 		if (!fd.IsSet())
 			return;
 
@@ -321,8 +322,13 @@ clear_caches(void *address, size_t length, uint32 flags)
 //	#pragma mark -
 
 
+/*!	Searches PATH for \a file.
+	If the program will be executed in another \a directory than the current
+	one (posix_spawn()), relative paths are searched there. \a buffer gets what
+	is to be used there, too, so still a relative path.
+*/
 status_t
-__look_up_in_path(const char *file, char *buffer)
+__look_up_in_path(const char *file, const char *directory, char *buffer)
 {
 	// get the PATH
 	const char* paths = getenv("PATH");
@@ -354,13 +360,23 @@ __look_up_in_path(const char *file, char *buffer)
 			strcat(path, "/");
 		strcat(path, file);
 
+		const char* localPath = path;
+		char localBuffer[B_PATH_NAME_LENGTH];
+		if (directory != NULL && path[0] != '/') {
+			if (snprintf(localBuffer, sizeof(localBuffer), "%s/%s", directory,
+					path) >= (int)sizeof(localBuffer)) {
+				continue;
+			}
+			localPath = localBuffer;
+		}
+
 		// check whether it is a file
 		struct stat st;
-		if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
+		if (stat(localPath, &st) != 0 || !S_ISREG(st.st_mode))
 			continue;
 
 		// if executable, we've found what we are looking for
-		if (access(path, X_OK) == 0) {
+		if (access(localPath, X_OK) == 0) {
 			strlcpy(buffer, path, B_PATH_NAME_LENGTH);
 			return B_OK;
 		}

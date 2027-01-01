@@ -24,7 +24,21 @@ extern int __gAPIVersion;
 extern char _single_threaded;
 	/* This determines if a process runs single threaded or not */
 
-status_t __look_up_in_path(const char *name, char *buffer);
+/* what the kernel needs to execute a program */
+struct prepared_exec {
+	const char*	path;
+	char**		flat_args;
+	size_t		flat_args_size;
+	int32		arg_count;
+	int32		env_count;
+	char		invoker[B_FILE_NAME_LENGTH];
+};
+
+status_t __look_up_in_path(const char *name, const char *directory,
+			char *buffer);
+status_t __prepare_exec(const char* path, const char* directory,
+			char* const args[], char* const environment[],
+			bool useDefaultInterpreter, struct prepared_exec* prepared);
 status_t __parse_invoke_line(char *invoker, char ***_newArgs,
 			char * const **_oldArgs, int32 *_argCount, const char *arg0);
 status_t __get_next_image_dependency(image_id id, uint32 *cookie,
