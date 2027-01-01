@@ -4,6 +4,8 @@
  */
 
 
+#include <time.h>
+
 #include <ByteOrder.h>
 #include <Messenger.h>
 #include <MessengerPrivate.h>
@@ -30,6 +32,9 @@ swap_data(type_code type, void *_data, size_t length, swap_action action)
 	// ToDo: these are not safe. If the length is smaller than the size of
 	// the type to be converted, too much data may be read. R5 behaves in the
 	// same way though.
+	if (type == B_TIME_TYPE)
+		type = sizeof(time_t) == sizeof(int64) ? B_INT64_TYPE : B_INT32_TYPE;
+
 	switch (type) {
 		// 16 bit types
 		case B_INT16_TYPE:
@@ -49,7 +54,6 @@ swap_data(type_code type, void *_data, size_t length, swap_action action)
 		case B_FLOAT_TYPE:
 		case B_INT32_TYPE:
 		case B_UINT32_TYPE:
-		case B_TIME_TYPE:
 		case B_RECT_TYPE:
 		case B_POINT_TYPE:
 #if B_HAIKU_32_BIT
