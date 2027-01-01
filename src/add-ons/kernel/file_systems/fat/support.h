@@ -225,6 +225,9 @@ void local_to_GMT(const timespec* tspLocal, timespec* tspGMT);
 // IO
 
 status_t slist_insert_buf(vnode* deviceNode, size_t size);
+off_t visible_size(vnode* bsdNode);
+void start_filling(vnode* bsdNode, off_t oldSize);
+void stop_filling(vnode* bsdNode, off_t filledEnd);
 status_t fill_gap_with_zeros(vnode* bsdNode, off_t pos, off_t newSize);
 status_t sync_clusters(vnode* bsdNode);
 

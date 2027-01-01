@@ -137,6 +137,70 @@ run(const char* what, size_t firstOffset, size_t pieceSize, size_t gap,
 }
 
 
+static void
+expect(const char* name, const char* what, const char* contents, size_t size)
+{
+	sSize = size;
+	memcpy(sModel, contents, size);
+	check(name, what, size, 0);
+}
+
+
+/*!	Opens an attribute of \a size bytes with O_TRUNC, and writes one byte at 1. */
+static void
+test_truncate(size_t size)
+{
+	const char* name = "test:truncate";
+	char what[64];
+
+	for (int create = 0; create < 2; create++) {
+		snprintf(what, sizeof(what), "O_TRUNC of %zu bytes%s", size,
+			create ? ", with O_CREAT" : "");
+
+		memset(sBuffer, 'x', size);
+		if (fs_write_attr(sFile, name, B_RAW_TYPE, 0, sBuffer, size)
+				!= (ssize_t)size) {
+			printf("  %s: write: %s\n", what, strerror(errno));
+			sErrors++;
+			return;
+		}
+
+		int attribute = create
+			? fs_fopen_attr(sFile, name, B_RAW_TYPE,
+				O_RDWR | O_CREAT | O_TRUNC)
+			: fs_fopen_attr(sFile, name, B_RAW_TYPE, O_RDWR | O_TRUNC);
+		if (attribute < 0) {
+			printf("  %s: open: %s\n", what, strerror(errno));
+			sErrors++;
+			return;
+		}
+
+		expect(name, what, "", 0);
+		if (pwrite(attribute, "y", 1, 1) != 1) {
+			printf("  %s: write at 1: %s\n", what, strerror(errno));
+			sErrors++;
+		}
+		expect(name, what, "\0y", 2);
+		close(attribute);
+		fs_remove_attr(sFile, name);
+	}
+
+	// fs_write_attr() replaces the attribute, also with nothing
+	memset(sBuffer, 'x', size);
+	fs_write_attr(sFile, name, B_RAW_TYPE, 0, sBuffer, size);
+	fs_write_attr(sFile, name, B_RAW_TYPE, 0, "abc", 3);
+	expect(name, "fs_write_attr() of 3 bytes", "abc", 3);
+	fs_write_attr(sFile, name, B_RAW_TYPE, 1, "z", 1);
+	expect(name, "fs_write_attr() of 1 byte at 1", "azc", 3);
+	if (fs_write_attr(sFile, name, B_RAW_TYPE, 0, "", 0) != 0) {
+		printf("  fs_write_attr() of nothing: %s\n", strerror(errno));
+		sErrors++;
+	}
+	expect(name, "fs_write_attr() of nothing", "", 0);
+	fs_remove_attr(sFile, name);
+}
+
+
 int
 main(int argc, char** argv)
 {
@@ -160,6 +224,10 @@ main(int argc, char** argv)
 	run("first write at 20000", 20000, 3000, 0, 2, false);
 	run("small, then a gap of 5000", 0, 100, 5000, 5, false);
 	run("small, then a gap of 13000", 0, 100, 13000, 5, true);
+
+	test_truncate(30);
+	test_truncate(700);
+	test_truncate(20000);
 
 	for (int i = 0; i < rounds; i++) {
 		size_t piece = 1 + rand() % 6000;

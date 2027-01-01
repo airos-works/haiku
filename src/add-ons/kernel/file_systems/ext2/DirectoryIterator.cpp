@@ -27,6 +27,7 @@
 #	define TRACE(x...) ;
 #	define ASSERT(x) ;
 #endif
+#define ERROR(x...) dprintf("\33[34mext2:\33[0m " x)
 
 
 struct HashedEntry
@@ -251,6 +252,8 @@ DirectoryIterator::Restart()
 	fLogicalBlock = fStartLogicalBlock;
 	fPhysicalBlock = fStartPhysicalBlock;
 	fDisplacement = fPreviousDisplacement = fStartDisplacement;
+	if (fIndexing)
+		fParent->Restart();
 }
 
 
@@ -286,12 +289,19 @@ DirectoryIterator::AddEntry(Transaction& transaction, const char* name,
 
 	bool firstSplit = fNumBlocks == 1 && fVolume->IndexedDirectories();
 
-	fNumBlocks++;
-
 	if (fIndexing) {
 		TRACE("DirectoryIterator::AddEntry(): Adding another HTree leaf\n");
-		fNumBlocks += fParent->BlocksNeededForNewEntry();
-	} else if (firstSplit) {
+		if (fParent->IsFull()) {
+			// TODO: split the block of the index
+			ERROR("The index of directory %" B_PRIdINO " is full\n",
+				fDirectory->ID());
+			return B_DEVICE_FULL;
+		}
+	}
+
+	fNumBlocks++;
+
+	if (firstSplit) {
 		// Allocate another block (fNumBlocks should become 3)
 		TRACE("DirectoryIterator::AddEntry(): Creating index for directory\n");
 		fNumBlocks++;
@@ -305,7 +315,7 @@ DirectoryIterator::AddEntry(Transaction& transaction, const char* name,
 	if (firstSplit || fIndexing) {
 		// firstSplit and fIndexing are mutually exclusive
 		return _SplitIndexedBlock(transaction, name, nameLength, id, type,
-			fNumBlocks - 1, firstSplit);
+			firstSplit);
 	}
 
 	fLogicalBlock = fNumBlocks - 1;
@@ -367,6 +377,7 @@ DirectoryIterator::RemoveEntry(Transaction& transaction)
 
 		if (fDisplacement == maxSize) {
 			previousEntry->SetInodeID(0);
+			fDirectory->SetDirEntryChecksum(block);
 			fDisplacement = 0;
 			return B_OK;
 		} else if (fDisplacement > maxSize) {
@@ -376,7 +387,7 @@ DirectoryIterator::RemoveEntry(Transaction& transaction)
 		}
 
 		dirEntry = (ext2_dir_entry*)&block[fDisplacement];
-		memcpy(&block[fPreviousDisplacement], &block[fDisplacement],
+		memmove(&block[fPreviousDisplacement], &block[fDisplacement],
 			dirEntry->Length());
 
 		previousEntry->SetLength(fDisplacement - fPreviousDisplacement
@@ -398,9 +409,10 @@ DirectoryIterator::RemoveEntry(Transaction& transaction)
 		dirEntry = (ext2_dir_entry*)&block[fDisplacement];
 
 		memcpy(buffer, dirEntry->name, (uint32)dirEntry->name_length);
+		buffer[dirEntry->name_length] = '\0';
 
 		fDisplacement = 0;
-		status_t status = FindEntry(dirEntry->name);
+		status_t status = FindEntry(buffer);
 		if (status == B_ENTRY_NOT_FOUND)
 			return B_BAD_DATA;
 		if (status != B_OK)
@@ -461,7 +473,8 @@ DirectoryIterator::_AllocateBestEntryInBlock(uint8 nameLength, uint16& pos,
 	uint32 maxSize = _MaxSize();
 	
 	uint16 bestPos = maxSize;
-	uint16 bestLength = maxSize;
+	uint16 bestLength = maxSize + 1;
+		// (an empty block is just large enough)
 	uint16 bestRealLength = maxSize;
 	ext2_dir_entry* dirEntry;
 	
@@ -473,10 +486,10 @@ DirectoryIterator::_AllocateBestEntryInBlock(uint8 nameLength, uint16& pos,
 			return B_BAD_DATA;
 		}
 
-		uint16 realLength = EXT2_DIR_REC_LEN(dirEntry->NameLength());
-		uint16 emptySpace = dirEntry->Length();
-		if (dirEntry->InodeID() != 0)
-			emptySpace -= realLength;
+		// A removed entry is replaced, its old name does not take any space
+		uint16 realLength = dirEntry->InodeID() != 0
+			? EXT2_DIR_REC_LEN(dirEntry->NameLength()) : 0;
+		uint16 emptySpace = dirEntry->Length() - realLength;
 		if (emptySpace == requiredLength) {
 			// Found an exact match
 			TRACE("DirectoryIterator::_AllocateBestEntryInBlock(): Found an "
@@ -547,13 +560,11 @@ DirectoryIterator::_AddEntry(Transaction& transaction, const char* name,
 
 status_t
 DirectoryIterator::_SplitIndexedBlock(Transaction& transaction,
-	const char* name, uint8 nameLength, ino_t id, uint8 type,
-	uint32 newBlocksPos, bool firstSplit)
+	const char* name, uint8 nameLength, ino_t id, uint8 type, bool firstSplit)
 {
 	// Block is full, split required
-	TRACE("DirectoryIterator::_SplitIndexedBlock(.., %s, %u, %" B_PRIdINO ", %"
-		B_PRIu32 ", %c)\n", name, nameLength, id, newBlocksPos,
-		firstSplit ? 't' : 'f');
+	TRACE("DirectoryIterator::_SplitIndexedBlock(.., %s, %u, %" B_PRIdINO ", "
+		"%c)\n", name, nameLength, id, firstSplit ? 't' : 'f');
 
 	// Allocate a buffer for the entries in the block
 	uint8* buffer = new(std::nothrow) uint8[fBlockSize];
@@ -566,6 +577,7 @@ DirectoryIterator::_SplitIndexedBlock(Transaction& transaction,
 
 	// Prepare block to hold the first half of the entries and fill the buffer
 	CachedBlock cachedFirst(fVolume);
+	CachedBlock cachedRoot(fVolume);
 
 	if (firstSplit) {
 		// Save all entries to the buffer
@@ -573,7 +585,7 @@ DirectoryIterator::_SplitIndexedBlock(Transaction& transaction,
 		if (status != B_OK)
 			return status;
 
-		const uint8* srcBlock = cachedFirst.SetTo(firstPhysicalBlock);
+		const uint8* srcBlock = cachedRoot.SetTo(firstPhysicalBlock);
 		if (srcBlock == NULL)
 			return B_IO_ERROR;
 
@@ -599,7 +611,7 @@ DirectoryIterator::_SplitIndexedBlock(Transaction& transaction,
 		fDirectory->Node().SetFlag(EXT2_INODE_INDEXED);
 		HTreeRoot* root;
 
-		secondBlock = cachedFirst.SetToWritable(transaction,
+		secondBlock = cachedRoot.SetToWritable(transaction,
 			firstPhysicalBlock, true);
 		if (secondBlock == NULL)
 			return B_IO_ERROR;
@@ -635,10 +647,19 @@ DirectoryIterator::_SplitIndexedBlock(Transaction& transaction,
 	if (status != B_OK)
 		return status;
 
-	uint32 displacement = firstSplit ? 2 * (sizeof(HTreeFakeDirEntry) + 4) : 0;
+	uint32 displacement = 0;
+	if (firstSplit) {
+		// The names start behind "..", which gets longer if the first of them is
+		// removed.
+		displacement = ((ext2_dir_entry*)buffer)->Length();
+		if (displacement != sizeof(HTreeFakeDirEntry) + 4)
+			return B_BAD_DATA;
+		displacement += ((ext2_dir_entry*)&buffer[displacement])->Length();
+	}
 
 	HashedEntry entry;
 	ext2_dir_entry* dirEntry = NULL;
+	uint32 totalLength = 0;
 
 	while (displacement < maxSize) {
 		entry.position = &buffer[displacement];
@@ -648,6 +669,21 @@ DirectoryIterator::_SplitIndexedBlock(Transaction& transaction,
 			"length: %u, entry length: %u\n", entry.position,
 			dirEntry->name_length,
 			dirEntry->Length());
+
+		if (displacement + EXT2_DIR_REC_LEN(1) > maxSize
+			|| dirEntry->Length() < EXT2_DIR_REC_LEN(dirEntry->InodeID() != 0
+				? dirEntry->name_length : 1)
+			|| displacement + dirEntry->Length() > maxSize) {
+			ERROR("directory %" B_PRIdINO " has an invalid entry\n",
+				fDirectory->ID());
+			return B_BAD_DATA;
+		}
+
+		if (dirEntry->InodeID() == 0) {
+			// This one was removed
+			displacement += dirEntry->Length();
+			continue;
+		}
 
 		char cbuffer[256];
 		memcpy(cbuffer, dirEntry->name, dirEntry->name_length);
@@ -660,6 +696,7 @@ DirectoryIterator::_SplitIndexedBlock(Transaction& transaction,
 		if (status != B_OK)
 			return status;
 
+		totalLength += EXT2_DIR_REC_LEN(dirEntry->name_length);
 		displacement += dirEntry->Length();
 	}
 
@@ -679,23 +716,55 @@ DirectoryIterator::_SplitIndexedBlock(Transaction& transaction,
 	TRACE("DirectoryIterator::_SplitIndexedBlock(): %s -> %" B_PRIu32 "\n",
 		name, entry.hash);
 
-	entrySet.Insert(entry);
+	status = entrySet.Insert(entry);
+	if (status != B_OK)
+		return status;
+	totalLength += newLength;
 
-	// Move first half of entries to the first block
+	// Move first half of entries to the first block. The names have different
+	// lengths, so that half of their number might not fit.
 	VectorSet<HashedEntry>::Iterator iterator = entrySet.Begin();
-	int32 median = entrySet.Count() / 2;
 	displacement = 0;
 	TRACE("DirectoryIterator::_SplitIndexedBlock(): Count: %" B_PRId32
-		", median: %" B_PRId32 "\n", entrySet.Count(), median);
+		", length: %" B_PRIu32 "\n", entrySet.Count(), totalLength);
 
 	uint32 previousHash = (*iterator).hash;
 
-	for (int32 i = 0; i < median; ++i) {
-		dirEntry = (ext2_dir_entry*)(*iterator).position;
+	while (iterator != entrySet.End()) {
+		ext2_dir_entry* nextEntry = (ext2_dir_entry*)(*iterator).position;
+		uint32 realLength = EXT2_DIR_REC_LEN(nextEntry->name_length);
+		if (displacement != 0
+			&& displacement + realLength / 2 > totalLength / 2) {
+			break;
+		}
+
+		dirEntry = nextEntry;
 		previousHash = (*iterator).hash;
 
-		uint32 realLength = EXT2_DIR_REC_LEN(dirEntry->name_length);
+		dirEntry->SetLength((uint16)realLength);
+		memcpy(&firstBlock[displacement], dirEntry, realLength);
 
+		displacement += realLength;
+		iterator++;
+	}
+
+	bool collision = false;
+
+	while (iterator != entrySet.End() && (*iterator).hash == previousHash) {
+		// Keep collisions on the same block
+		TRACE("DirectoryIterator::_SplitIndexedBlock(): Handling collisions\n");
+
+		// This isn't the ideal solution, but it is a rare occurance
+		ext2_dir_entry* nextEntry = (ext2_dir_entry*)(*iterator).position;
+		uint32 realLength = EXT2_DIR_REC_LEN(nextEntry->name_length);
+
+		if (displacement + realLength > maxSize) {
+			// Doesn't fit on the block
+			collision = true;
+			break;
+		}
+
+		dirEntry = nextEntry;
 		dirEntry->SetLength((uint16)realLength);
 		memcpy(&firstBlock[displacement], dirEntry, realLength);
 
@@ -710,29 +779,11 @@ DirectoryIterator::_SplitIndexedBlock(Transaction& transaction,
 
 	fDirectory->SetDirEntryChecksum(firstBlock);
 
-	bool collision = false;
-
-	while (iterator != entrySet.End() && (*iterator).hash == previousHash) {
-		// Keep collisions on the same block
-		TRACE("DirectoryIterator::_SplitIndexedBlock(): Handling collisions\n");
-
-		// This isn't the ideal solution, but it is a rare occurance
-		dirEntry = (ext2_dir_entry*)(*iterator).position;
-
-		if (displacement + dirEntry->Length() > maxSize) {
-			// Doesn't fit on the block
-			collision = true;
-			break;
-		}
-
-		memcpy(&firstBlock[displacement], dirEntry, dirEntry->Length());
-
-		displacement += dirEntry->Length();
-		iterator++;
-	}
-
-	// Save the hash to store in the parent
-	uint32 medianHash = (*iterator).hash;
+	// Save the hash to store in the parent. (If all entries are in the first
+	// block, the second one gets those with a greater hash; the lowest bit is
+	// not part of it.)
+	uint32 medianHash = iterator != entrySet.End()
+		? (*iterator).hash : previousHash + 2;
 
 	// Update parent
 	if (firstSplit) {
@@ -743,8 +794,7 @@ DirectoryIterator::_SplitIndexedBlock(Transaction& transaction,
 		
 		++htreeEntry;
 		htreeEntry->SetBlock(2);
-		htreeEntry->SetHash(medianHash);
-
+		htreeEntry->SetHash(collision ? medianHash | 1 : medianHash);
 
 		off_t start = (off_t)root->root_info_length
 			+ 2 * (sizeof(HTreeFakeDirEntry) + 4);
@@ -763,7 +813,7 @@ DirectoryIterator::_SplitIndexedBlock(Transaction& transaction,
 	}
 	else {
 		status = fParent->InsertEntry(transaction, medianHash, fNumBlocks - 1,
-			newBlocksPos, collision);
+			collision);
 	}
 	if (status != B_OK)
 		return status;
@@ -799,10 +849,17 @@ DirectoryIterator::_SplitIndexedBlock(Transaction& transaction,
 		iterator++;
 	}
 
-	// Update last entry in the block
-	oldLength = dirEntry->Length();
-	dirEntry = (ext2_dir_entry*)&secondBlock[displacement - oldLength];
-	dirEntry->SetLength(maxSize - displacement + oldLength);
+	if (displacement == 0) {
+		// All of them have the same hash, and are in the first block
+		dirEntry = (ext2_dir_entry*)secondBlock;
+		memset(dirEntry, 0, EXT2_DIR_REC_LEN(0));
+		dirEntry->SetLength(maxSize);
+	} else {
+		// Update last entry in the block
+		oldLength = dirEntry->Length();
+		dirEntry = (ext2_dir_entry*)&secondBlock[displacement - oldLength];
+		dirEntry->SetLength(maxSize - displacement + oldLength);
+	}
 
 	fDirectory->SetDirEntryChecksum(secondBlock);
 
@@ -820,14 +877,6 @@ DirectoryIterator::_NextBlock()
 	TRACE("DirectoryIterator::_NextBlock()\n");
 	if (fIndexing) {
 		TRACE("DirectoryIterator::_NextBlock(): Indexing\n");
-		if (!fParent->HasCollision()) {
-			TRACE("DirectoryIterator::_NextBlock(): next block doesn't "
-				"contain collisions from previous block\n");
-#ifndef COLLISION_TEST
-			return B_ENTRY_NOT_FOUND;
-#endif
-		}
-
 		return fParent->GetNext(fLogicalBlock);
 	}
 

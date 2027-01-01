@@ -7,7 +7,7 @@
 #include "LocaleBackend.h"
 
 #include <dlfcn.h>
-#include <pthread.h>
+#include <locks.h>
 #include <string.h>
 
 #include <new>
@@ -33,23 +33,9 @@ static create_instance_t sCreateInstanceFunc = NULL;
 static destroy_instance_t sDestroyInstanceFunc = NULL;
 
 
-static pthread_once_t sBackendInitOnce = PTHREAD_ONCE_INIT;
-
-
-static void
-LoadBackend()
-{
-	// Other threads use gGlobalLocaleBackend as soon as it is set without
-	// going through the pthread_once(), so publish it only once it is
-	// initialized.
-	LocaleBackend* backend;
-	LocaleBackend::CreateBackend(backend);
-	if (backend != NULL) {
-		backend->Initialize(&gGlobalLocaleDataBridge);
-		__atomic_store_n(&gGlobalLocaleBackend, backend, __ATOMIC_RELEASE);
-	}
-}
-
+// The child can retry an interrupted first initialization. Nothing in
+// the new backend is visible to other threads until publication.
+mutex gLocaleBackendLock = MUTEX_INITIALIZER("locale backend");
 
 
 LocaleBackend::LocaleBackend()
@@ -65,11 +51,17 @@ LocaleBackend::~LocaleBackend()
 status_t
 LocaleBackend::LoadBackend()
 {
-	if (gGlobalLocaleBackend == NULL) {
-		pthread_once(&sBackendInitOnce, &BPrivate::Libroot::LoadBackend);
-	}
+	MutexLocker locker(gLocaleBackendLock);
+	if (__atomic_load_n(&gGlobalLocaleBackend, __ATOMIC_ACQUIRE) != NULL)
+		return B_OK;
 
-	return gGlobalLocaleBackend != NULL ? B_OK : B_ERROR;
+	LocaleBackend* backend;
+	status_t status = CreateBackend(backend);
+	if (status != B_OK)
+		return status;
+	backend->Initialize(&gGlobalLocaleDataBridge);
+	__atomic_store_n(&gGlobalLocaleBackend, backend, __ATOMIC_RELEASE);
+	return B_OK;
 }
 
 
@@ -177,7 +169,7 @@ LocaleBackend* GetCurrentLocaleBackend()
 	if (info != NULL && info->backend != NULL) {
 		return info->backend;
 	}
-	return gGlobalLocaleBackend;
+	return __atomic_load_n(&gGlobalLocaleBackend, __ATOMIC_ACQUIRE);
 }
 
 }	// namespace Libroot

@@ -43,6 +43,9 @@ public:
 	inline	bool				IsBusy() const;
 	inline	void				SetBusy(bool busy);
 
+	inline	bool				IsPinned() const;
+	inline	void				SetPinned(bool pinned);
+
 	inline	bool				IsRemoved() const;
 	inline	void				SetRemoved(bool removed);
 
@@ -92,6 +95,7 @@ private:
 	static	const uint32		kFlagsCovering		= 0x00000100;
 	static	const uint32		kFlagsBeingWrittenBack = 0x00000200;
 	static	const uint32		kFlagsWriteBackPending = 0x00000400;
+	static	const uint32		kFlagsPinned		= 0x00000800;
 	static	const uint32		kFlagsType			= 0xfffff000;
 
 	static	const uint32		kBucketCount		= 32;
@@ -137,6 +141,23 @@ vnode::SetBusy(bool busy)
 		atomic_or(&fFlags, kFlagsBusy);
 	else
 		atomic_and(&fFlags, ~kFlagsBusy);
+}
+
+
+bool
+vnode::IsPinned() const
+{
+	return (fFlags & kFlagsPinned) != 0;
+}
+
+
+void
+vnode::SetPinned(bool pinned)
+{
+	if (pinned)
+		atomic_or(&fFlags, kFlagsPinned);
+	else
+		atomic_and(&fFlags, ~kFlagsPinned);
 }
 
 

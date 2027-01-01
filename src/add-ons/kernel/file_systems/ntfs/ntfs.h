@@ -45,8 +45,14 @@ struct volume {
 };
 
 typedef struct vnode {
+	vnode()
+	{
+		rw_lock_init(&size_lock, "ntfs file size");
+	}
+
 	~vnode()
 	{
+		rw_lock_destroy(&size_lock);
 		free(name);
 	}
 
@@ -63,6 +69,10 @@ typedef struct vnode {
 
 	char*		name = NULL;
 	void*		file_cache = NULL;
+
+	rw_lock		size_lock;
+		// Writing to the file read-locks it, changing its size write-locks it.
+		// Always acquired before the lock of the volume.
 } vnode;
 
 

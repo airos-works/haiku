@@ -30,7 +30,7 @@ HTreeEntryIterator::HTreeEntryIterator(off_t offset, Inode* directory)
 	:
 	fDirectory(directory),
 	fVolume(directory->GetVolume()),
-	fHasCollision(false),
+	fHash(0),
 	fLimit(0),
 	fCount(0),
 	fBlockSize(directory->GetVolume()->BlockSize()),
@@ -43,6 +43,8 @@ HTreeEntryIterator::HTreeEntryIterator(off_t offset, Inode* directory)
 		fFirstEntry = offset / sizeof(HTreeEntry);
 		fCurrentEntry = fFirstEntry;
 	}
+	fStartEntry = fCurrentEntry;
+	fStartBlockNum = fBlockNum;
 
 	TRACE("HTreeEntryIterator::HTreeEntryIterator(): created %p, block %" B_PRIu64 ", "
 		"entry no. %u, parent: %p\n", this, fBlockNum, fCurrentEntry,
@@ -50,12 +52,12 @@ HTreeEntryIterator::HTreeEntryIterator(off_t offset, Inode* directory)
 }
 
 
-HTreeEntryIterator::HTreeEntryIterator(uint32 block, uint32 blockSize,
-	Inode* directory, HTreeEntryIterator* parent, bool hasCollision)
+HTreeEntryIterator::HTreeEntryIterator(fsblock_t block, uint32 blockSize,
+	Inode* directory, HTreeEntryIterator* parent)
 	:
 	fDirectory(directory),
 	fVolume(directory->GetVolume()),
-	fHasCollision(hasCollision),
+	fHash(0),
 	fLimit(0),
 	fCount(0),
 	fFirstEntry(1),
@@ -66,10 +68,12 @@ HTreeEntryIterator::HTreeEntryIterator(uint32 block, uint32 blockSize,
 	fChild(NULL)
 {
 	// fCurrentEntry is initialized to 1 to skip the fake directory entry
+	fStartEntry = fCurrentEntry;
+	fStartBlockNum = fBlockNum;
 	fInitStatus = B_OK;
 
 	TRACE("HTreeEntryIterator::HTreeEntryIterator(): created %p, block %"
-		B_PRIu32 ", parent: %p\n", this, block, fParent);
+		B_PRIu64 ", parent: %p\n", this, block, fParent);
 }
 
 
@@ -137,6 +141,8 @@ HTreeEntryIterator::Lookup(uint32 hash, int indirections,
 {
 	TRACE("HTreeEntryIterator::Lookup()\n");
 
+	fHash = hash;
+
 	if (fCount == 0)
 		return B_ENTRY_NOT_FOUND;
 
@@ -182,6 +188,8 @@ HTreeEntryIterator::Lookup(uint32 hash, int indirections,
 	--start;
 
 	fCurrentEntry = ((uint8*)start - block) / sizeof(HTreeEntry);
+	fStartEntry = fCurrentEntry;
+	fStartBlockNum = fBlockNum;
 
 	if (indirections == 0) {
 		TRACE("HTreeEntryIterator::Lookup(): Creating an indexed directory "
@@ -209,7 +217,7 @@ HTreeEntryIterator::Lookup(uint32 hash, int indirections,
 	delete fChild;
 
 	fChild = new(std::nothrow) HTreeEntryIterator(blockNum, fBlockSize,
-		fDirectory, this, (start->Hash() & 1) == 1);
+		fDirectory, this);
 	if (fChild == NULL)
 		return B_NO_MEMORY;
 	
@@ -222,40 +230,42 @@ HTreeEntryIterator::Lookup(uint32 hash, int indirections,
 }
 
 
+/*!	Moves on to the next block, if that has more names with the hash that was
+	looked up: its own hash is the same one then, with the lowest bit set.
+	Otherwise, nothing is changed, and B_ENTRY_NOT_FOUND is returned.
+*/
 status_t
 HTreeEntryIterator::GetNext(uint32& childBlock)
 {
-	fCurrentEntry++;
 	TRACE("HTreeEntryIterator::GetNext(): current entry: %u count: %u, "
 		"limit: %u\n", fCurrentEntry, fCount, fLimit);
-	bool endOfBlock = fCurrentEntry >= (fCount + fFirstEntry);
 
+	const bool endOfBlock = fCurrentEntry + 1 >= fCount + fFirstEntry;
 	if (endOfBlock) {
 		TRACE("HTreeEntryIterator::GetNext(): end of entries in the block\n");
 		if (fParent == NULL) {
 			TRACE("HTreeEntryIterator::GetNext(): block was the root block\n");
 			return B_ENTRY_NOT_FOUND;
 		}
-		
+
 		uint32 logicalBlock;
 		status_t status = fParent->GetNext(logicalBlock);
 		if (status != B_OK)
 			return status;
-		
+
 		TRACE("HTreeEntryIterator::GetNext(): moving to next block: %" B_PRIx32
 			"\n", logicalBlock);
-		
-		status = fDirectory->FindBlock(logicalBlock * fBlockSize, fBlockNum);
+
+		status = fDirectory->FindBlock((off_t)logicalBlock * fBlockSize,
+			fBlockNum);
 		if (status != B_OK)
 			return status;
-		
+
 		fFirstEntry = 1; // Skip fake directory entry
 		fCurrentEntry = 1;
 		status = Init();
 		if (status != B_OK)
 			return status;
-
-		fHasCollision = fParent->HasCollision();
 	}
 
 	CachedBlock cached(fVolume);
@@ -263,60 +273,53 @@ HTreeEntryIterator::GetNext(uint32& childBlock)
 	if (block == NULL)
 		return B_IO_ERROR;
 
-	HTreeEntry* entry = &((HTreeEntry*)block)[fCurrentEntry];
+	const HTreeEntry* entries = (const HTreeEntry*)block;
+	if (!endOfBlock) {
+		// (The first entry of a block has no hash, it is the one in the parent)
+		if ((entries[fCurrentEntry + 1].Hash() & ~1) != fHash)
+			return B_ENTRY_NOT_FOUND;
+		fCurrentEntry++;
+	}
 
-	if (!endOfBlock)
-		fHasCollision = (entry[fCurrentEntry].Hash() & 1) == 1;
-	
+	childBlock = entries[fCurrentEntry].Block();
 	TRACE("HTreeEntryIterator::GetNext(): next block: %" B_PRIu32 "\n",
-		entry->Block());
+		childBlock);
 
-	childBlock = entry->Block();
-	
 	return B_OK;
 }
 
 
-uint32
-HTreeEntryIterator::BlocksNeededForNewEntry()
+/*!	Goes back to the block that Lookup() found, after GetNext() was called. */
+void
+HTreeEntryIterator::Restart()
 {
-	TRACE("HTreeEntryIterator::BlocksNeededForNewEntry(): block num: %"
-		B_PRIu64 ", volume: %p\n", fBlockNum, fVolume);
-	CachedBlock cached(fVolume);
-
-	const uint8* blockData = cached.SetTo(fBlockNum);
-	if (blockData == NULL)
-		return 0;
-	const HTreeEntry* entries = (const HTreeEntry*)blockData;
-	const HTreeCountLimit* countLimit =
-		(const HTreeCountLimit*)&entries[fFirstEntry];
-
-	uint32 newBlocks = 0;
-	if (countLimit->IsFull()) {
-		newBlocks++;
-
-		if (fParent != NULL)
-			newBlocks += fParent->BlocksNeededForNewEntry();
-		else {
-			// Need a new level
-			HTreeRoot* root = (HTreeRoot*)entries;
-
-			if (root->indirection_levels == 1) {
-				// Maximum supported indirection levels reached
-				return B_DEVICE_FULL;
-			}
-
-			newBlocks++;
-		}
+	fCurrentEntry = fStartEntry;
+	if (fBlockNum != fStartBlockNum) {
+		fBlockNum = fStartBlockNum;
+		Init();
+			// (an error leaves no entries)
 	}
-
-	return newBlocks;
+	if (fParent != NULL)
+		fParent->Restart();
 }
 
 
+/*!	Whether there is no room for another entry. To split a block of the index is
+	not implemented.
+*/
+bool
+HTreeEntryIterator::IsFull() const
+{
+	return fCount >= fLimit;
+}
+
+
+/*!	\a hasCollision tells that the names in the new block begin with the hash the
+	block before it ends with.
+*/
 status_t
 HTreeEntryIterator::InsertEntry(Transaction& transaction, uint32 hash,
-	off_t blockNum, off_t newBlocksPos, bool hasCollision)
+	uint32 blockNum, bool hasCollision)
 {
 	TRACE("HTreeEntryIterator::InsertEntry(): block num: %" B_PRIu64 "\n",
 		fBlockNum);
@@ -331,37 +334,8 @@ HTreeEntryIterator::InsertEntry(Transaction& transaction, uint32 hash,
 	HTreeCountLimit* countLimit = (HTreeCountLimit*)&entries[fFirstEntry];
 	uint16 count = countLimit->Count();
 
-	if (count == countLimit->Limit()) {
-		TRACE("HTreeEntryIterator::InsertEntry(): Splitting the node\n");
-		panic("Splitting a HTree node required, but isn't yet fully "
-			"supported\n");
-
-		fsblock_t physicalBlock;
-		status_t status = fDirectory->FindBlock(newBlocksPos, physicalBlock);
-		if (status != B_OK)
-			return status;
-
-		CachedBlock secondCached(fVolume);
-		uint8* secondBlockData = secondCached.SetToWritable(transaction,
-			physicalBlock);
-		if (secondBlockData == NULL)
-			return B_IO_ERROR;
-
-		uint32 maxSize = fBlockSize;
-		if (fVolume->HasMetaGroupChecksumFeature())
-			maxSize -= sizeof(ext2_dir_entry_tail);
-
-		HTreeFakeDirEntry* fakeEntry = (HTreeFakeDirEntry*)secondBlockData;
-		fakeEntry->inode_id = 0; // ?
-		fakeEntry->SetEntryLength(fBlockSize);
-		fakeEntry->name_length = 0;
-		fakeEntry->file_type = 0; // ?
-
-		HTreeEntry* secondBlockEntries = (HTreeEntry*)secondBlockData;
-		memmove(&entries[fFirstEntry + count / 2], &secondBlockEntries[1],
-			(count - count / 2) * sizeof(HTreeEntry));
-		_SetHTreeEntryChecksum(secondBlockData);
-	}
+	if (count >= countLimit->Limit())
+		return B_DEVICE_FULL;
 
 	TRACE("HTreeEntryIterator::InsertEntry(): Inserting node. Count: %u, "
 		"current entry: %u\n", count, fCurrentEntry);
@@ -374,14 +348,7 @@ HTreeEntryIterator::InsertEntry(Transaction& transaction, uint32 hash,
 			(count + fFirstEntry - fCurrentEntry - 1) * sizeof(HTreeEntry));
 	}
 
-	if (fCurrentEntry == fFirstEntry) {
-		entries[fCurrentEntry + 1].SetHash(hash);
-	} else {
-		uint32 oldHash = entries[fCurrentEntry].Hash();
-		entries[fCurrentEntry].SetHash(hasCollision ? oldHash | 1 : oldHash & ~1);
-		entries[fCurrentEntry + 1].SetHash((oldHash & 1) == 0 ? hash & ~1
-			: hash | 1);
-	}
+	entries[fCurrentEntry + 1].SetHash(hasCollision ? hash | 1 : hash & ~1);
 	entries[fCurrentEntry + 1].SetBlock(blockNum);
 	fCount = count + 1;
 	countLimit->SetCount(fCount);

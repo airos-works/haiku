@@ -41,6 +41,8 @@ public:
 
 			uint32			Start() const { return fStart; }
 			uint32			CommitID() const { return fCommitID; }
+			void			SetTo(uint32 logStart, uint32 commitID)
+								{ fStart = logStart; fCommitID = commitID; }
 
 			Journal*		GetJournal() { return fJournal; }
 
@@ -101,6 +103,7 @@ Journal::Journal(Volume* fsVolume, Volume* jVolume)
 	fLogEnd(0),
 	fFreeBlocks(0),
 	fMaxTransactionSize(0),
+	fDescriptorTags(1),
 	fCurrentCommitID(0),
 	fHasSubTransaction(false),
 	fSeparateSubTransactions(false),
@@ -149,6 +152,7 @@ Journal::Journal()
 	fLogEnd(0),
 	fFreeBlocks(0),
 	fMaxTransactionSize(0),
+	fDescriptorTags(1),
 	fCurrentCommitID(0),
 	fHasSubTransaction(false),
 	fSeparateSubTransactions(false),
@@ -511,16 +515,25 @@ Journal::_WriteTransactionToLog()
 		}
 	}
 
+	// The free blocks can only be counted in a log that is started: after it was
+	// ended, its end is still where it was.
+	if (!fIsStarted) {
+		status_t status = StartLog();
+		if (status != B_OK)
+			return status;
+	}
+
 	TRACE("Journal::_WriteTransactionToLog(): free log blocks: %" B_PRIu32
 		"\n", FreeLogBlocks());
-	if (size > FreeLogBlocks()) {
+	const size_t logBlocks = _LogBlocks(size);
+	if (logBlocks >= FreeLogBlocks()) {
 		TRACE("Journal::_WriteTransactionToLog(): Syncing block cache\n");
 		cache_sync_transaction(fFilesystemBlockCache, fTransactionID);
 
-		if (size > FreeLogBlocks()) {
-			panic("Transaction fits, but sync didn't result in enough"
-				"free space.\n\tGot %" B_PRIu32 " when at least %" B_PRIuSIZE
-				" was expected.", FreeLogBlocks(), size);
+		if (logBlocks >= FreeLogBlocks()) {
+			panic("Transaction fits, but sync didn't result in enough "
+				"free space.\n\tGot %" B_PRIu32 " when more than %" B_PRIuSIZE
+				" was expected.", FreeLogBlocks(), logBlocks);
 		}
 	}
 
@@ -528,8 +541,6 @@ Journal::_WriteTransactionToLog()
 		"the transaction\n");
 
 	fHasSubTransaction = false;
-	if (!fIsStarted)
-		StartLog();
 
 	// Prepare Descriptor block
 	TRACE("Journal::_WriteTransactionToLog(): attempting to allocate space for "
@@ -789,14 +800,18 @@ Journal::_LoadSuperBlock()
 	fLogStart = superblock.LogStart();
 	fLogSize = superblock.NumBlocks();
 
-	uint32 descriptorTags = (fBlockSize - sizeof(JournalHeader))
+	fDescriptorTags = (fBlockSize - 2 * sizeof(JournalHeader))
 		/ sizeof(JournalBlockTag);
-		// Maximum tags per descriptor block
-	uint32 maxDescriptors = (fLogSize - 1) / (descriptorTags + 2);
-		// Maximum number of full journal transactions
-	fMaxTransactionSize = maxDescriptors * descriptorTags;
-	fMaxTransactionSize += (fLogSize - 1) - fMaxTransactionSize - 2;
-		// Maximum size of a "logical" transaction
+		// Maximum tags per descriptor block, as written by
+		// _WritePartialTransactionToLog()
+	uint32 usableBlocks = fLogSize > 2 ? fLogSize - 2 : 0;
+		// The first one is the superblock, and one has to stay free: a log
+		// that is full could not be told from an empty one
+	uint32 rest = usableBlocks % (fDescriptorTags + 2);
+	fMaxTransactionSize = usableBlocks / (fDescriptorTags + 2)
+		* fDescriptorTags + (rest > 2 ? rest - 2 : 0);
+		// Maximum size of a "logical" transaction, each descriptor block with
+		// its tags is followed by a commit block
 		// TODO: Why is "superblock.MaxTransactionBlocks();" zero?
 	//fFirstCacheCommitID = fFirstCommitID - fTransactionID /*+ 1*/;
 
@@ -1295,6 +1310,16 @@ Journal::_FullTransactionSize() const
 }
 
 
+/*!	The number of blocks that a transaction of \a size blocks takes in the log,
+	together with its descriptor and commit blocks.
+*/
+size_t
+Journal::_LogBlocks(size_t size) const
+{
+	return size + (size + fDescriptorTags - 1) / fDescriptorTags * 2;
+}
+
+
 size_t
 Journal::_MainTransactionSize() const
 {
@@ -1381,6 +1406,12 @@ Journal::_TransactionWritten(int32 transactionID, int32 event, void* _logEntry)
 
 		if (journal->_SaveSuperBlock() != B_OK)
 			panic("ext2: Failed to write journal superblock\n");
+	} else {
+		// An earlier transaction is still needed, and so is this part of the
+		// log. It becomes free together with the one of the entry before.
+		LogEntry* previous = journal->fLogEntries.GetPrevious(logEntry);
+		if (previous != NULL)
+			previous->SetTo(logEntry->Start(), logEntry->CommitID());
 	}
 
 	TRACE("Journal::_TransactionWritten(): Removing log entry\n");

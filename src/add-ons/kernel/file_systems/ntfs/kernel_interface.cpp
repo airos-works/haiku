@@ -628,6 +628,17 @@ fs_get_vnode_name(fs_volume* _volume, fs_vnode* _node, char* buffer, size_t buff
 
 
 static status_t
+fs_set_flags(fs_volume* _volume, fs_vnode* _node, void* _cookie, int flags)
+{
+	CALLED();
+	file_cookie* cookie = (file_cookie*)_cookie;
+	cookie->open_mode = (cookie->open_mode & ~O_APPEND) | (flags & O_APPEND);
+
+	return B_OK;
+}
+
+
+static status_t
 fs_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 	void* buffer, size_t bufferLength)
 {
@@ -651,6 +662,52 @@ fs_read_stat(fs_volume* _volume, fs_vnode* _node, struct stat* stat)
 
 	if (ntfs_fuse_getstat(&volume->lowntfs, NULL, ni, stat) != 0)
 		return errno;
+	if (S_ISREG(node->mode))
+		stat->st_size = node->size;
+	return B_OK;
+}
+
+
+/*!	Sets the size of the file. The volume must be locked, and the node's
+	\c size_lock write-locked.
+*/
+static status_t
+set_file_size(vnode* node, ntfs_inode* ni, s64 size)
+{
+	ntfs_attr* na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
+	if (na == NULL)
+		return errno;
+	NtfsAttrCloser naCloser(na);
+
+	if (ntfs_attr_truncate(na, size) != 0)
+		return errno;
+	node->size = na->data_size;
+	file_cache_set_size(node->file_cache, node->size);
+	return B_OK;
+}
+
+
+/*!	Writes zeros from \a start, where the file ended until now, to \a end. The
+	disk has zeros there already, but the last page of the file may be in memory:
+	what a mapping stored behind the old end must not become a part of the file.
+	The volume must not be locked, as writing the pages does that.
+*/
+static status_t
+fill_gap(vnode* node, off_t start, off_t end)
+{
+	// Only that one page can have anything else than zeros
+	end = min_c(end, (off_t)ROUNDUP(start, B_PAGE_SIZE));
+
+	while (start < end) {
+		size_t size = end - start;
+		status_t status = file_cache_write(node->file_cache, start, NULL, &size);
+		if (status != B_OK)
+			return status;
+		if (size == 0)
+			return B_IO_ERROR;
+		start += size;
+	}
+
 	return B_OK;
 }
 
@@ -660,8 +717,11 @@ fs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat, uint
 {
 	CALLED();
 	volume* volume = (struct volume*)_volume->private_volume;
-	MutexLocker lock(volume->lock);
 	vnode* node = (vnode*)_node->private_node;
+	WriteLocker sizeLocker;
+	if ((mask & B_STAT_SIZE) != 0)
+		sizeLocker.SetTo(node->size_lock, false);
+	MutexLocker lock(volume->lock);
 
 	if ((volume->fs_info_flags & B_FS_IS_READONLY) != 0)
 		return B_READ_ONLY_DEVICE;
@@ -672,10 +732,11 @@ fs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat, uint
 	NtfsInodeCloser niCloser(ni);
 
 	bool updateTime = false;
+	off_t gapStart = -1;
 	const uid_t euid = geteuid();
 
 	const bool isOwnerOrRoot = (euid == 0 || euid == (uid_t)node->uid);
-	const bool hasWriteAccess = fs_access(_volume, _node, W_OK);
+	const bool hasWriteAccess = fs_access(_volume, _node, W_OK) == B_OK;
 
 	if ((mask & B_STAT_SIZE) != 0 && node->size != stat->st_size) {
 		if ((node->mode & S_IFDIR) != 0)
@@ -683,15 +744,12 @@ fs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat, uint
 		if (!hasWriteAccess)
 			return B_NOT_ALLOWED;
 
-		ntfs_attr* na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
-		if (na == NULL)
-			return errno;
-		NtfsAttrCloser naCloser(na);
+		if (stat->st_size > node->size)
+			gapStart = node->size;
 
-		if (ntfs_attr_truncate(na, stat->st_size) != 0)
-			return errno;
-		node->size = na->data_size;
-		file_cache_set_size(node->file_cache, node->size);
+		status_t status = set_file_size(node, ni, stat->st_size);
+		if (status != B_OK)
+			return status;
 
 		updateTime = true;
 	}
@@ -759,6 +817,16 @@ fs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat, uint
 	}
 
 	ntfs_inode_mark_dirty(ni);
+
+	if (gapStart >= 0) {
+		const off_t end = node->size;
+		niCloser.Unset();
+		lock.Unlock();
+
+		status_t status = fill_gap(node, gapStart, end);
+		if (status != B_OK)
+			return status;
+	}
 
 	notify_stat_changed(_volume->id, node->parent_inode, node->inode, mask);
 	return B_OK;
@@ -835,8 +903,11 @@ fs_open(fs_volume* _volume, fs_vnode* _node, int openMode, void** _cookie)
 {
 	CALLED();
 	volume* volume = (struct volume*)_volume->private_volume;
-	MutexLocker lock(volume->lock);
 	vnode* node = (vnode*)_node->private_node;
+	WriteLocker sizeLocker;
+	if ((openMode & O_TRUNC) != 0)
+		sizeLocker.SetTo(node->size_lock, false);
+	MutexLocker lock(volume->lock);
 
 	// opening a directory read-only is allowed (but no data can be read)
 	if ((node->mode & S_IFDIR) != 0 && (openMode & O_RWMASK) != 0)
@@ -877,15 +948,9 @@ fs_open(fs_volume* _volume, fs_vnode* _node, int openMode, void** _cookie)
 		if ((openMode & O_RWMASK) == O_RDONLY)
 			return B_NOT_ALLOWED;
 
-		ntfs_attr* na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
-		if (na == NULL)
-			return errno;
-		NtfsAttrCloser naCloser(na);
-
-		if (ntfs_attr_truncate(na, 0) != 0)
-			return errno;
-		node->size = na->data_size;
-		file_cache_set_size(node->file_cache, node->size);
+		status_t status = set_file_size(node, ni, 0);
+		if (status != B_OK)
+			return status;
 
 		if (cookie->last_size != 0) {
 			cookie->last_size = node->size;
@@ -911,6 +976,19 @@ fs_read(fs_volume* _volume, fs_vnode* _node, void* _cookie, off_t pos,
 
 	ASSERT((cookie->open_mode & O_RWMASK) == O_RDONLY || (cookie->open_mode & O_RDWR) != 0);
 
+	if (pos < 0)
+		return B_BAD_VALUE;
+
+	volume* volume = (struct volume*)_volume->private_volume;
+	MutexLocker lock(volume->lock);
+	if (pos >= node->size) {
+		*length = 0;
+		return B_OK;
+	}
+	if (*length > (uint64)(node->size - pos))
+		*length = node->size - pos;
+	lock.Unlock();
+
 	return file_cache_read(node->file_cache, pos, buffer, length);
 }
 
@@ -921,7 +999,6 @@ fs_write(fs_volume* _volume, fs_vnode* _node, void* _cookie, off_t pos,
 {
 	CALLED();
 	volume* volume = (struct volume*)_volume->private_volume;
-	MutexLocker lock(volume->lock);
 	vnode* node = (vnode*)_node->private_node;
 	file_cookie* cookie = (file_cookie*)_cookie;
 
@@ -930,35 +1007,81 @@ fs_write(fs_volume* _volume, fs_vnode* _node, void* _cookie, off_t pos,
 
 	ASSERT((cookie->open_mode & O_WRONLY) != 0 || (cookie->open_mode & O_RDWR) != 0);
 
+	if (*_length == 0)
+		return B_OK;
+
+	// While the file gets longer, nobody else may write to it: the gap would be
+	// filled over what they wrote.
+	ReadLocker readLocker(node->size_lock);
+	WriteLocker writeLocker(node->size_lock, false, false);
+	if ((cookie->open_mode & O_APPEND) != 0 || pos > node->size
+		|| (pos >= 0 && *_length > (uint64)(node->size - pos))) {
+		readLocker.Unlock();
+		writeLocker.Lock();
+	}
+
+	MutexLocker lock(volume->lock);
+
 	if (cookie->open_mode & O_APPEND)
 		pos = node->size;
 	if (pos < 0)
 		return B_BAD_VALUE;
+	if (*_length > (uint64)(INT64_MAX - pos))
+		return B_FILE_TOO_LARGE;
 
-	if (pos + s64(*_length) > node->size) {
+	const off_t oldSize = node->size;
+	const off_t end = pos + *_length;
+	if (end > oldSize) {
 		ntfs_inode* ni = ntfs_inode_open(volume->ntfs, node->inode);
 		if (ni == NULL)
 			return errno;
 		NtfsInodeCloser niCloser(ni);
 
-		ntfs_attr* na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
-		if (na == NULL)
-			return errno;
-		NtfsAttrCloser naCloser(na);
-
-		if (ntfs_attr_truncate(na, pos + *_length) != 0)
-			return errno;
-		node->size = na->data_size;
-		file_cache_set_size(node->file_cache, node->size);
+		// Keep stat() and read() at the old end until the data is there.
+		// Page faults must not populate the new pages with zeros either.
+		file_cache_set_valid_end(node->file_cache, oldSize);
+		status_t status = set_file_size(node, ni, end);
+		if (status != B_OK) {
+			file_cache_set_valid_end(node->file_cache, INT64_MAX);
+			return status;
+		}
+		node->size = oldSize;
 	}
 
 	lock.Unlock();
 
-	status_t status = file_cache_write(node->file_cache, pos, buffer, _length);
+	status_t status = fill_gap(node, oldSize, pos);
+	if (status == B_OK) {
+		// NTFS already returns zeros for the uninitialized whole pages.
+		if (pos > oldSize)
+			file_cache_set_valid_end(node->file_cache, pos);
+		status = file_cache_write(node->file_cache, pos, buffer, _length);
+	}
 	if (status != B_OK)
-		return status;
+		*_length = 0;
 
 	lock.Lock();
+	if (end > oldSize) {
+		const off_t writtenEnd = *_length > 0
+			? max_c(oldSize, pos + (off_t)*_length) : oldSize;
+		node->size = end;
+		if (writtenEnd < end) {
+			// A short copy (e.g. an inaccessible user page) must not
+			// leave the unwritten tail in the file.
+			ntfs_inode* ni = ntfs_inode_open(volume->ntfs, node->inode);
+			if (ni == NULL)
+				status = errno;
+			else {
+				NtfsInodeCloser niCloser(ni);
+				status_t truncateStatus = set_file_size(node, ni, writtenEnd);
+				if (truncateStatus != B_OK)
+					status = truncateStatus;
+			}
+		}
+		file_cache_set_valid_end(node->file_cache, INT64_MAX);
+	}
+	if (status != B_OK)
+		return status;
 
 	// periodically notify if the file size has changed
 	if ((node->lowntfs_close_state & CLOSE_GHOST) == 0
@@ -1352,7 +1475,7 @@ fs_vnode_ops gNtfsVnodeOps = {
 	NULL,	// get_file_map
 
 	&fs_ioctl,
-	NULL,
+	&fs_set_flags,
 	NULL,	// fs_select
 	NULL,	// fs_deselect
 	&fs_fsync,

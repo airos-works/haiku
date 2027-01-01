@@ -968,6 +968,24 @@ ntfs_fuse_rm(struct lowntfs_context *ctx, ino_t parent, const char *name,
 		goto exit;
 	}
 
+#ifdef __HAIKU__
+	// A vnode cache miss opens the inode and its ancestors to find its
+	// name. libntfs must never have a second copy of any of them open.
+	// The volume lock keeps the directory entry stable across the lookup.
+	if (!no_check_open) {
+		if (ntfs_inode_close(dir_ni)) {
+			res = -errno;
+			goto out;
+		}
+		close_state = ntfs_haiku_get_close_state(ctx, ino);
+		dir_ni = ntfs_inode_open(ctx->vol, INODE(parent));
+		if (!dir_ni) {
+			res = -errno;
+			goto out;
+		}
+	}
+#endif
+
 	ni = ntfs_inode_open(ctx->vol, ino);
 	if (!ni) {
 		res = -errno;
@@ -1035,7 +1053,6 @@ ntfs_fuse_rm(struct lowntfs_context *ctx, ino_t parent, const char *name,
 		if ((of->ino == ino) && !(of->state & CLOSE_GHOST)) {
 #else
 	if (!no_check_open) {
-		close_state = ntfs_haiku_get_close_state(ctx, ino);
 		if (close_state && (*close_state & CLOSE_GHOST) == 0) {
 			// Directories cannot use ghost hard links. Keep the vnode
 			// reference and mark it as unlinked after a successful delete.

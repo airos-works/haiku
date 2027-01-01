@@ -234,8 +234,11 @@ DPCQueue::Cancel(DPCCallback* callback)
 	// there are multiple threads trying to cancel the callback at the same
 	// time, the condition variable of the first thread will be used.
 	ConditionVariable condition;
-	if (fCallbackDoneCondition == NULL)
+	const bool owner = fCallbackDoneCondition == NULL;
+	if (owner) {
+		condition.Init(this, "dpc callback done");
 		fCallbackDoneCondition = &condition;
+	}
 
 	// add our wait entry
 	ConditionVariableEntry waitEntry;
@@ -244,6 +247,11 @@ DPCQueue::Cancel(DPCCallback* callback)
 	// wait
 	locker.Unlock();
 	waitEntry.Wait();
+
+	// The first waiter can wake up while the worker is still notifying
+	// the others. The worker detached this condition before waking us.
+	if (owner)
+		condition.WaitForNotifications();
 
 	return false;
 }

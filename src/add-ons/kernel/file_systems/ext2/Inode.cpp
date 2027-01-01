@@ -7,7 +7,9 @@
 
 #include "Inode.h"
 
+#include <errno.h>
 #include <string.h>
+#include <AutoDeleter.h>
 #include <util/AutoLock.h>
 #include <NodeMonitor.h>
 
@@ -38,6 +40,7 @@
 
 Inode::Inode(Volume* volume, ino_t id)
 	:
+	fFillStart(INT64_MAX),
 	fVolume(volume),
 	fID(id),
 	fCache(NULL),
@@ -72,6 +75,7 @@ Inode::Inode(Volume* volume, ino_t id)
 
 Inode::Inode(Volume* volume)
 	:
+	fFillStart(INT64_MAX),
 	fVolume(volume),
 	fID(0),
 	fCache(NULL),
@@ -204,8 +208,8 @@ Inode::UpdateNodeFromDisk()
 		}
 	}
 
-	uint32 numLinks = fNode.NumLinks();
-	fUnlinked = numLinks == 0 || (IsDirectory() && numLinks == 1);
+	fUnlinked = fNode.NumLinks() == 0;
+		// (one link is a directory with too many others in it to be counted)
 
 	return B_OK;
 }
@@ -235,16 +239,86 @@ Inode::FindBlock(off_t offset, fsblock_t& block, uint32 *_count)
 }
 
 
-status_t
-Inode::ReadAt(off_t pos, uint8* buffer, size_t* _length)
+/*!	The size of the file for those who read it, or ask for its size. While a
+	write or ftruncate() makes it longer, it keeps its old size, until everything
+	it has got is there. Needs no lock.
+*/
+off_t
+Inode::VisibleSize() const
 {
-	return file_cache_read(FileCache(), pos, buffer, _length);
+	while (true) {
+		const off_t size = Size();
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+			// If this is the new size already, then either fFillStart is set, or
+			// the file has been filled
+		const off_t fillStart = atomic_get64(&fFillStart);
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+
+		// A write that fails takes the size back: that could be over since we
+		// looked at it. (This also reads both halves of the size again.)
+		if (size == Size())
+			return min_c(size, fillStart);
+	}
+}
+
+
+/*!	To be called before the file gets longer than \a oldSize, with the journal and
+	fLock locked. The new blocks still hold what was there before. Until
+	StopFilling() is called the file has its old size for everybody else: see
+	VisibleSize() for reading it and for its size, and file_cache_set_valid_end()
+	for page faults and what is read in advance. The caller fills the new part
+	from its beginning to its end meanwhile, and keeps the journal locked: every
+	write does, so no other one can come in between.
+*/
+void
+Inode::StartFilling(off_t oldSize)
+{
+	file_cache_set_valid_end(FileCache(), oldSize);
+	atomic_set64(&fFillStart, oldSize);
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+		// who sees the new size must see this
+}
+
+
+/*!	The new part of the file has its contents up to \a filledEnd. If the file is
+	longer than that, because a write failed and the size could not be set back,
+	the rest stays hidden. The next write that gets there has to fill it.
+	The journal must still be locked.
+*/
+void
+Inode::StopFilling(off_t filledEnd)
+{
+	if (Size() <= filledEnd) {
+		file_cache_set_valid_end(FileCache(), INT64_MAX);
+		atomic_set64(&fFillStart, INT64_MAX);
+	} else
+		atomic_set64(&fFillStart, filledEnd);
 }
 
 
 status_t
+Inode::ReadAt(off_t pos, uint8* buffer, size_t* _length)
+{
+	// Don't return a part of what a write is just adding. (The file cache only
+	// knows how far the write got.)
+	const off_t size = VisibleSize();
+	if (pos >= size) {
+		*_length = 0;
+		return B_OK;
+	}
+	if (pos >= 0 && (uint64)*_length > (uint64)(size - pos))
+		*_length = size - pos;
+
+	return file_cache_read(FileCache(), pos, buffer, _length);
+}
+
+
+/*!	With \a append, the data goes to the end of the file, whatever \a pos is. No
+	other write can get in between then.
+*/
+status_t
 Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
-	size_t* _length)
+	size_t* _length, bool append)
 {
 	TRACE("Inode::WriteAt(%" B_PRIdOFF ", %p, *(%p) = %" B_PRIuSIZE ")\n", pos,
 		buffer, _length, *_length);
@@ -259,7 +333,11 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 	readLocker.Unlock();
 
 	TRACE("Inode::WriteAt(): Starting transaction\n");
-	transaction.Start(fVolume->GetJournal());
+	status_t status = transaction.Start(fVolume->GetJournal());
+	if (status != B_OK) {
+		*_length = 0;
+		return status;
+	}
 
 	WriteLocker writeLocker(fLock);
 
@@ -268,58 +346,106 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 	_BigtimeToTimespec(real_time_clock_usecs(), &timespec);
 	SetModificationTime(&timespec);
 
-	// NOTE: Debugging info to find why sometimes resize doesn't happen
-	size_t length = *_length;
-#ifdef TRACE_EXT2
-	off_t oldEnd = pos + length;
-	TRACE("Inode::WriteAt(): Old calc for end? %x:%x\n",
-		(int)(oldEnd >> 32), (int)(oldEnd & 0xFFFFFFFF));
-#endif
+	const size_t length = *_length;
+	const off_t oldSize = VisibleSize();
+	if (append) {
+		// The journal is locked: this is where the file ends until we are done
+		pos = oldSize;
+	}
+	const off_t end = pos + (off_t)length;
+	const bool filling = end > oldSize;
 
-	off_t end = pos + (off_t)length;
-	off_t oldSize = Size();
+	status = CheckWritable(min_c(pos, oldSize), min_c(end, oldSize));
+	if (status != B_OK) {
+		*_length = 0;
+		writeLocker.Unlock();
+		WriteLockInTransaction(transaction);
+			// reverts the modification time
+		return status;
+	}
 
-	TRACE("Inode::WriteAt(): Old size: %" B_PRIdOFF ":%" B_PRIdOFF
-		", new size: %" B_PRIdOFF ":%" B_PRIdOFF "\n",
-		oldSize >> 32, oldSize & 0xFFFFFFFF,
-		end >> 32, end & 0xFFFFFFFF);
+	TRACE("Inode::WriteAt(): Old size: %" B_PRIdOFF ", new size: %" B_PRIdOFF
+		"\n", oldSize, end);
 
-	if (end > oldSize) {
-		status_t status = Resize(transaction, end);
-		if (status != B_OK) {
-			*_length = 0;
-			WriteLockInTransaction(transaction);
-			return status;
-		}
-
-		status = WriteBack(transaction);
-		if (status != B_OK) {
-			*_length = 0;
-			WriteLockInTransaction(transaction);
-			return status;
-		}
+	if (filling) {
+		// The file keeps its old size for everybody else, until the data is
+		// there. (It may already be long enough, if a write failed that could
+		// not be undone.)
+		StartFilling(oldSize);
+		if (end > Size())
+			status = Resize(transaction, end);
+		if (status == B_OK)
+			status = WriteBack(transaction);
 	}
 
 	writeLocker.Unlock();
 
-	if (oldSize < pos)
-		FillGapWithZeros(oldSize, pos);
+	if (status == B_OK && oldSize < pos)
+		status = FillGapWithZeros(oldSize, pos);
 
-	if (length == 0) {
-		// Probably just changed the file size with the pos parameter
-		return B_OK;
+	// (if length is 0, just the file size has been changed with the pos
+	// parameter)
+	if (status == B_OK && length != 0) {
+		TRACE("Inode::WriteAt(): Performing write: %p, %" B_PRIdOFF ", %p, %"
+			B_PRIuSIZE "\n", FileCache(), pos, buffer, *_length);
+		status = file_cache_write(FileCache(), pos, buffer, _length);
 	}
-
-	TRACE("Inode::WriteAt(): Performing write: %p, %" B_PRIdOFF ", %p, %"
-		B_PRIuSIZE "\n", FileCache(), pos, buffer, *_length);
-	status_t status = file_cache_write(FileCache(), pos, buffer,
-		_length);
+	if (status != B_OK)
+		*_length = 0;
 
 	WriteLockInTransaction(transaction);
+
+	if (filling) {
+		const off_t filledEnd = status == B_OK
+			? pos + (off_t)*_length : oldSize;
+		if (filledEnd < end && filledEnd < Size()) {
+			// Take back what holds no data. This also adjusts the file cache,
+			// which aborting the transaction does not.
+			status_t undoStatus = Resize(transaction, filledEnd);
+			if (status == B_OK)
+				status = undoStatus;
+		}
+		StopFilling(filledEnd);
+	}
 
 	TRACE("Inode::WriteAt(): Done\n");
 
 	return status;
+}
+
+
+/*!	Whether all blocks of the file from the one with \a start to the one before
+	\a end can be written to. A block that is missing, or was allocated, but never
+	written, cannot: we don't add blocks in the middle of a file.
+	If \a start is the end of the file, this checks its last block, which gets
+	zeros or data, too, when the file gets longer.
+*/
+status_t
+Inode::CheckWritable(off_t start, off_t end)
+{
+	const off_t blockSize = fVolume->BlockSize();
+	start -= start % blockSize;
+	end = min_c(end, Size());
+
+	while (start < end) {
+		fsblock_t block;
+		uint32 count = 1;
+		status_t status = FindBlock(start, block, &count);
+		if (status != B_OK)
+			return status;
+		if (count == 0)
+			return B_BAD_DATA;
+		if (block == 0) {
+			// TODO: allocate it
+			ERROR("inode %" B_PRIdINO " has a hole at %" B_PRIdOFF ", writing "
+				"there is not supported\n", fID, start);
+			return B_UNSUPPORTED;
+		}
+
+		start += count * blockSize;
+	}
+
+	return B_OK;
 }
 
 
@@ -343,6 +469,8 @@ Inode::FillGapWithZeros(off_t start, off_t end)
 		status_t status = file_cache_write(fCache, start, NULL, &size);
 		if (status != B_OK)
 			return status;
+		if (size == 0)
+			return B_IO_ERROR;
 
 		start += size;
 	}
@@ -361,8 +489,11 @@ Inode::Resize(Transaction& transaction, off_t size)
 
 	off_t oldSize = Size();
 
-	if (size == oldSize)
+	// (a file that is removed can have blocks without having a size)
+	if (size == oldSize && (!fUnlinked || size != 0 || NumBlocks() == 0
+			|| (Flags() & EXT2_INODE_EXTENTS) == 0)) {
 		return B_OK;
+	}
 
 	TRACE("Inode::Resize(): old size: %" B_PRIdOFF ", new size: %" B_PRIdOFF
 		"\n", oldSize, size);
@@ -370,10 +501,8 @@ Inode::Resize(Transaction& transaction, off_t size)
 	status_t status;
 	if (size > oldSize) {
 		status = _EnlargeDataStream(transaction, size);
-		if (status != B_OK) {
-			// Restore original size
-			_ShrinkDataStream(transaction, oldSize);
-		}
+			// If this fails, the size is still the old one, and aborting the
+			// transaction takes back the blocks that could be allocated
 	} else
 		status = _ShrinkDataStream(transaction, size);
 
@@ -441,6 +570,80 @@ Inode::InitDirectory(Transaction& transaction, Inode* parent)
 }
 
 
+/*!	Sets the target of a new symbolic link. One that does not fit into the inode
+	gets a block of its own, that must have zeros behind the target. Writing it
+	through the file cache would leave there what the block had before.
+	The caller creates the file cache afterwards, and writes back the inode.
+*/
+status_t
+Inode::WriteSymLink(Transaction& transaction, const char* path)
+{
+	const size_t length = strlen(path);
+	if (length < EXT2_SHORT_SYMLINK_LENGTH) {
+		strcpy(fNode.symlink, path);
+		fNode.SetSize(length);
+		return B_OK;
+	}
+
+	const size_t blockSize = fVolume->BlockSize();
+	if (length >= blockSize)
+		return B_NAME_TOO_LONG;
+
+	status_t status = Resize(transaction, length);
+	if (status != B_OK)
+		return status;
+
+	fsblock_t blockNumber;
+	status = FindBlock(0, blockNumber);
+	if (status != B_OK)
+		return status;
+	if (blockNumber == 0)
+		return B_BAD_DATA;
+
+	char* block = (char*)calloc(1, blockSize);
+	if (block == NULL)
+		return B_NO_MEMORY;
+	MemoryDeleter deleter(block);
+	memcpy(block, path, length);
+
+	// As with the data of files, this has to be on the disk before the inode is
+	ssize_t written = write_pos(fVolume->Device(),
+		(off_t)blockNumber << fVolume->BlockShift(), block, blockSize);
+	if (written < 0)
+		return errno;
+	return written == (ssize_t)blockSize ? B_OK : B_IO_ERROR;
+}
+
+
+/*!	Returns B_DIRECTORY_NOT_EMPTY if there are any names but "." and ".." in the
+	directory.
+*/
+status_t
+Inode::CheckEmptyDirectory()
+{
+	DirectoryIterator iterator(this);
+	status_t status = iterator.InitCheck();
+
+	while (status == B_OK) {
+		char name[EXT2_NAME_LENGTH + 1];
+		size_t length = sizeof(name);
+		ino_t id;
+		status = iterator.GetNext(name, &length, &id);
+		if (status == B_OK) {
+			if (strcmp(name, ".") != 0 && strcmp(name, "..") != 0)
+				return B_DIRECTORY_NOT_EMPTY;
+
+			status = iterator.Next();
+		}
+	}
+
+	return status == B_ENTRY_NOT_FOUND ? B_OK : status;
+}
+
+
+/*!	Takes away one name of the inode; the only one of a directory. If there is no
+	other, the inode will be removed.
+*/
 status_t
 Inode::Unlink(Transaction& transaction)
 {
@@ -452,7 +655,7 @@ Inode::Unlink(Transaction& transaction)
 		return B_BAD_VALUE;
 	}
 
-	if ((IsDirectory() && numLinks == 2) || (numLinks == 1))  {
+	if (IsDirectory() || numLinks == 1)  {
 		fUnlinked = true;
 
 		fNode.num_links = 0;
@@ -460,10 +663,38 @@ Inode::Unlink(Transaction& transaction)
 		status_t status = remove_vnode(fVolume->FSVolume(), fID);
 		if (status != B_OK)
 			return status;
-	} else if (!IsDirectory() || numLinks > 2)
+	} else
 		fNode.SetNumLinks(--numLinks);
 
 	return WriteBack(transaction);
+}
+
+
+/*!	To be called when a directory in this one is gone. A directory with more of
+	them than can be counted has one link, and keeps it.
+*/
+status_t
+Inode::DecrementNumLinks(Transaction& transaction)
+{
+	if (fNode.NumLinks() > 2)
+		fNode.SetNumLinks(fNode.NumLinks() - 1);
+
+	return WriteBack(transaction);
+}
+
+
+/*!	To be called if anything fails after the vnode of a new inode was published:
+	aborts the transaction, and lets the vnode go away without touching the
+	disk, where the inode does not exist now. The caller still has to put it.
+*/
+void
+Inode::CreationFailed(Transaction& transaction)
+{
+	transaction.Done(false);
+
+	fUnlinked = false;
+		// see ext2_remove_vnode()
+	remove_vnode(fVolume->FSVolume(), fID);
 }
 
 
@@ -620,6 +851,12 @@ Inode::Create(Transaction& transaction, Inode* parent, const char* name,
 	TRACE("Inode::Create(): Updating ID\n");
 	inode->fID = id;
 
+	status = inode->_ClearOnDisk(transaction);
+	if (status != B_OK) {
+		delete inode;
+		return status;
+	}
+
 	if (inode->IsDirectory()) {
 		TRACE("Inode::Create(): Initializing directory\n");
 		status = inode->InitDirectory(transaction, parent);
@@ -662,15 +899,19 @@ Inode::Create(Transaction& transaction, Inode* parent, const char* name,
 
 	Vnode vnode;
 	status = vnode.Publish(transaction, inode, vnodeOps, publishFlags);
-	if (status != B_OK)
+	if (status != B_OK) {
+		delete inode;
 		return status;
+	}
 
 	if (!inode->IsSymLink()) {
 		// Vnode::Publish doesn't publish symlinks
 		if (!inode->IsDirectory()) {
 			status = inode->CreateFileCache();
-			if (status != B_OK)
+			if (status != B_OK) {
+				inode->CreationFailed(transaction);
 				return status;
+			}
 		}
 
 		inode->WriteLockInTransaction(transaction);
@@ -780,8 +1021,11 @@ Inode::TransactionDone(bool success)
 {
 	if (!success) {
 		// Revert any changes to the inode
-		if (UpdateNodeFromDisk() != B_OK)
-			panic("Failed to reload inode from disk!\n");
+		if (UpdateNodeFromDisk() != B_OK) {
+			// An inode that was just created may never have been used before,
+			// and has no valid checksum then.
+			ERROR("Failed to reload inode %" B_PRIdINO " from disk!\n", fID);
+		}
 	}
 }
 
@@ -820,20 +1064,24 @@ Inode::_EnlargeDataStream(Transaction& transaction, off_t size)
 	}
 
 	off_t end = size == 0 ? 0 : (size - 1) / fVolume->BlockSize() + 1;
+	status_t status;
 	if (Flags() & EXT2_INODE_EXTENTS) {
 		ExtentStream stream(fVolume, this, &fNode.extent_stream, Size());
-		stream.Enlarge(transaction, end);
-		ASSERT(stream.Check());
+		status = stream.Enlarge(transaction, end);
+		ASSERT(status != B_OK || stream.Check());
 	} else {
 		DataStream stream(fVolume, &fNode.stream, oldSize);
-		stream.Enlarge(transaction, end);
+		status = stream.Enlarge(transaction, end);
 	}
+	if (status != B_OK)
+		return status;
+
 	TRACE("Inode::_EnlargeDataStream(): Setting size to %" B_PRIdOFF "\n",
 		size);
 	fNode.SetSize(size);
-	TRACE("Inode::_EnlargeDataStream(): Setting allocated block count to %"
-		B_PRIdOFF "\n", end);
-	return _SetNumBlocks(end * (fVolume->BlockSize() / 512));
+	TRACE("Inode::_EnlargeDataStream(): Allocated %" B_PRIdOFF " blocks\n",
+		end);
+	return _SetNumBlocks(NumBlocks() + end * (fVolume->BlockSize() / 512));
 }
 
 
@@ -861,19 +1109,26 @@ Inode::_ShrinkDataStream(Transaction& transaction, off_t size)
 	}
 
 	off_t end = size == 0 ? 0 : (size - 1) / fVolume->BlockSize() + 1;
+	status_t status;
 	if (Flags() & EXT2_INODE_EXTENTS) {
 		ExtentStream stream(fVolume, this, &fNode.extent_stream, Size());
-		stream.Shrink(transaction, end);
-		ASSERT(stream.Check());
+		status = stream.Shrink(transaction, end);
+		ASSERT(status != B_OK || stream.Check());
 	} else {
 		DataStream stream(fVolume, &fNode.stream, oldSize);
-		stream.Shrink(transaction, end);
+		status = stream.Shrink(transaction, end);
 	}
+	if (status != B_OK)
+		return status;
 
 	fNode.SetSize(size);
-	TRACE("Inode::_ShrinkDataStream(): Setting allocated block count to %"
-		B_PRIdOFF "\n", end);
-	return _SetNumBlocks(end * (fVolume->BlockSize() / 512));
+	TRACE("Inode::_ShrinkDataStream(): Freed %" B_PRIdOFF " blocks\n", end);
+
+	// ("end" is the number of blocks that were freed, including those that held
+	// the block numbers. The count of an inode may be too low already.)
+	const uint64 freed = end * (fVolume->BlockSize() / 512);
+	const uint64 numBlocks = NumBlocks();
+	return _SetNumBlocks(numBlocks > freed ? numBlocks - freed : 0);
 }
 
 
@@ -908,6 +1163,29 @@ Inode::_SetNumBlocks(uint64 numBlocks)
 		fNode.ClearFlag(EXT2_INODE_HUGE_FILE);
 
 	fNode.SetNumBlocks64(numBlocks);
+	return B_OK;
+}
+
+
+/*!	Clears the whole inode on the disk, before it is written the first time. There
+	may be the attributes of a file that was removed behind the part of it that we
+	use, or anything, if the disk was in use before the volume was made.
+*/
+status_t
+Inode::_ClearOnDisk(Transaction& transaction)
+{
+	off_t blockNum;
+	status_t status = fVolume->GetInodeBlock(fID, blockNum);
+	if (status != B_OK)
+		return status;
+
+	CachedBlock cached(fVolume);
+	uint8* block = cached.SetToWritable(transaction, blockNum);
+	if (block == NULL)
+		return B_IO_ERROR;
+
+	memset(block + fVolume->InodeBlockIndex(fID) * fVolume->InodeSize(), 0,
+		fVolume->InodeSize());
 	return B_OK;
 }
 
@@ -1023,6 +1301,12 @@ Inode::_ExtentChecksum(ext2_extent_stream* stream) const
 void
 Inode::SetExtentChecksum(ext2_extent_stream* stream)
 {
+	if (stream == &fNode.extent_stream) {
+		// The root is part of the inode, and covered by its checksum. Behind it
+		// is no space for one of its own, but the generation of the inode.
+		return;
+	}
+
 	if (fVolume->HasMetaGroupChecksumFeature()) {
 		uint32 checksum = _ExtentChecksum(stream);
 		struct ext2_extent_tail *tail = (struct ext2_extent_tail *)

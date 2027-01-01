@@ -155,6 +155,7 @@ public:
 	static	off_t			CalculateLogSize(off_t numBlocks, off_t deviceSize);
 
 private:
+			status_t		_CreateContents(uint32 flags, Inode** indices);
 			status_t		_EraseUnusedBootBlock();
 
 protected:

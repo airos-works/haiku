@@ -640,6 +640,11 @@ UnixStreamEndpoint::Sendable()
 	UnixFifo* peerFifo = fPeerEndpoint->fReceiveFifo;
 	UnixFifoLocker fifoLocker(peerFifo);
 
+	if (peerFifo->IsWriteShutdown() || peerFifo->IsReadShutdown()) {
+		// No space will be reported any more: a write fails at once.
+		RETURN_ERROR(EPIPE);
+	}
+
 	RETURN_ERROR(peerFifo->Writable());
 }
 

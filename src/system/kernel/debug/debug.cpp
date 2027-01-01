@@ -84,7 +84,7 @@ static const char* const kKDLMessageCommandSeparator = "@!";
 
 extern "C" int kgets(char* buffer, int length);
 
-void call_modules_hook(bool enter);
+void call_modules_hook(bool enter, bool resumed = false);
 
 static void syslog_write(const char* text, int32 length, bool notify);
 
@@ -1125,7 +1125,9 @@ exit_kernel_debugger()
 	if (sDebugScreenEnabled)
 		blue_screen_enter(true);
 
+	sDebuggerOnCPU = -1;
 	atomic_add(&sInDebugger, -1);
+	call_modules_hook(false, true);
 }
 
 
@@ -1168,6 +1170,7 @@ kernel_debugger_internal(const char* messagePrefix, const char* message,
 			// We're not handing over to a different CPU and we weren't
 			// called recursively, so we'll exit the debugger.
 			exit_kernel_debugger();
+			break;
 		}
 
 		sDebuggerOnCPU = previousCPU;
@@ -1633,7 +1636,7 @@ debug_strlcpy_trampoline(void* _parameters)
 
 
 void
-call_modules_hook(bool enter)
+call_modules_hook(bool enter, bool resumed)
 {
 	uint32 index = 0;
 	while (index < kMaxDebuggerModules && sDebuggerModules[index] != NULL) {
@@ -1641,8 +1644,11 @@ call_modules_hook(bool enter)
 
 		if (enter && module->enter_debugger != NULL)
 			module->enter_debugger();
-		else if (!enter && module->exit_debugger != NULL)
-			module->exit_debugger();
+		else if (!enter && module->exit_debugger != NULL) {
+			bool afterResume = (module->info.flags & B_DEBUGGER_EXIT_AFTER_RESUME) != 0;
+			if (resumed == afterResume)
+				module->exit_debugger();
+		}
 
 		index++;
 	}

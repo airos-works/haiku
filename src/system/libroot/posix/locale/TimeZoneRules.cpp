@@ -22,6 +22,7 @@
 #include <sys/stat.h>
 
 #include <syscalls.h>
+#include <vm_defs.h>
 
 #include "TimeZoneNames.h"
 
@@ -163,7 +164,13 @@ ZoneInfoFile::Init()
 	struct stat stat;
 	if (fstat(fd, &stat) == 0 && stat.st_size > 0) {
 		fSize = stat.st_size;
-		fMapping = mmap(NULL, fSize, PROT_READ, MAP_SHARED, fd, 0);
+		// mmap() asks the runtime loader for the caller's image name. A
+		// library initializer can hold the loader lock and need this zone.
+		void* address = NULL;
+		if (_kern_map_file("time zone data", &address, B_RANDOMIZED_ANY_ADDRESS,
+				fSize, B_READ_AREA, REGION_NO_PRIVATE_MAP, false, fd, 0) >= 0) {
+			fMapping = address;
+		}
 	}
 	_kern_close(fd);
 	if (fMapping == MAP_FAILED)

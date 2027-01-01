@@ -147,6 +147,11 @@ static const char* const __kdebug_level_marker_reference
 struct arch_debug_registers;
 
 
+// Module flag for exit hooks that wake threads. They must run only after
+// the other CPUs have been released and can drop their scheduler locks.
+#define B_DEBUGGER_EXIT_AFTER_RESUME 0x10000
+
+
 struct debugger_module_info {
 	module_info info;
 

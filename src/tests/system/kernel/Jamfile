@@ -1,7 +1,7 @@
 SubDir HAIKU_TOP src tests system kernel ;
 
 UsePrivateKernelHeaders ;
-UsePrivateHeaders shared ;
+UsePrivateHeaders shared storage ;
 
 SimpleTest maintenance_timeout_test : maintenance_timeout_test.cpp ;
 
@@ -22,6 +22,7 @@ SimpleTest fibo_fork : fibo_fork.cpp ;
 SimpleTest fibo_exec : fibo_exec.cpp ;
 
 SimpleTest exec_from_thread_test : exec_from_thread_test.cpp ;
+SimpleTest exec_path_length_test : exec_path_length_test.cpp ;
 
 SimpleTest fifo_poll_test : fifo_poll_test.cpp ;
 SimpleTest fifo_nonblocking_eof_test : fifo_nonblocking_eof_test.cpp ;
@@ -287,6 +288,10 @@ SimpleTest syscall_time : syscall_time.cpp ;
 SimpleTest system_time_cpus_test : system_time_cpus_test.cpp ;
 
 SimpleTest tlb_stale_write_test : tlb_stale_write_test.cpp ;
+
+SimpleTest unmount_busy_test : unmount_busy_test.cpp : be ;
+
+SimpleTest unmount_root_race_test : unmount_root_race_test.cpp : be ;
 
 SimpleTest wait_test_1 : wait_test_1.c ;
 SimpleTest wait_test_2 : wait_test_2.cpp ;

@@ -10,7 +10,6 @@
 #include <langinfo.h>
 #include <limits.h>
 #include <locale.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -21,6 +20,7 @@
 
 #include <ErrnoMaintainer.h>
 #include <LocaleData.h>
+#include <libroot_private.h>
 #include <timelocal.h>
 
 #include "GregorianTime.h"
@@ -43,25 +43,21 @@ namespace Libroot {
 // runtime loader's lock and may want this one.
 static recursive_lock sICULock = RECURSIVE_LOCK_INITIALIZER("ICU locale");
 static thread_id sICUCreator = -1;
-static pthread_once_t sForkHookOnce = PTHREAD_ONCE_INIT;
 
 // Guards the time zone of every backend.
 static mutex sTimeZoneLock = MUTEX_INITIALIZER("locale time zone");
 
 
-static void
-reinit_icu_lock()
+extern mutex gLocaleBackendLock;
+
+
+extern "C" void
+__reinit_locale_after_fork()
 {
+	mutex_init(&gLocaleBackendLock, "locale backend");
 	recursive_lock_init(&sICULock, "ICU locale");
 	sICUCreator = -1;
 	mutex_init(&sTimeZoneLock, "locale time zone");
-}
-
-
-static void
-register_fork_hook()
-{
-	pthread_atfork(NULL, NULL, &reinit_icu_lock);
 }
 
 
@@ -265,8 +261,6 @@ LazyLocaleBackend::LazyLocaleBackend()
 {
 	fTimeZoneName[0] = '\0';
 	fTimeZoneID[0] = '\0';
-
-	pthread_once(&sForkHookOnce, &register_fork_hook);
 
 	for (int i = 0; i <= LC_LAST; i++) {
 		strcpy(fNames[i], "POSIX");

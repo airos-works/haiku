@@ -25,7 +25,8 @@ static const char* kFileDevicesDir = "/dev/disk/virtual/files";
 KFileDiskDevice::KFileDiskDevice(partition_id id)
 	:
 	KDiskDevice(id),
-	fFilePath(NULL)
+	fFilePath(NULL),
+	fRemoveWhenUnmounted(0)
 {
 	SetDeviceFlags(DeviceFlags() | B_DISK_DEVICE_IS_FILE);
 }

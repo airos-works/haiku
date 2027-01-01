@@ -41,6 +41,7 @@ DataStream::DataStream(Volume* volume, ext2_data_stream* stream,
 	fFreeStart(0),
 	fFreeCount(0),
 	fRemovedBlocks(0),
+	fUsedBlocks(0),
 	fSize(size)
 {
 	fNumBlocks = size == 0 ? 0 : ((size - 1) >> fVolume->BlockShift()) + 1;
@@ -62,112 +63,73 @@ DataStream::FindBlock(off_t offset, fsblock_t& block, uint32 *_count)
 		return B_ENTRY_NOT_FOUND;
 	}
 
-	// TODO: we could return the size of the sparse range, as this might be more
-	// than just a block
+	// Find the list that has the number of the block. If it, or one of those
+	// before it is missing, then so are all blocks it would be for.
+	const uint32 fileBlock = index;
+	const uint32 numBlocks = (uint32)fNumBlocks;
+	const uint32* blocks;
+	uint32 blockCount;
+	uint32 indirectBlock = 0;
+	uint32 width = 0;
+		// how many blocks the lists in the current one are for
 
-	if (index < EXT2_DIRECT_BLOCKS) {
-		// direct blocks
-		block = B_LENDIAN_TO_HOST_INT32(fStream->direct[index]);
-		ASSERT(block != 0);
-		if (_count) {
-			*_count = 1;
-			uint32 nextBlock = block;
-			while (++index < EXT2_DIRECT_BLOCKS
-				&& fStream->direct[index] == ++nextBlock)
-				(*_count)++;
-		}
-	} else if ((index -= EXT2_DIRECT_BLOCKS) < kIndirectsPerBlock) {
-		// indirect blocks
-		CachedBlock cached(fVolume);
-		uint32* indirectBlocks = (uint32*)cached.SetTo(B_LENDIAN_TO_HOST_INT32(
-			fStream->indirect));
-		if (indirectBlocks == NULL)
-			return B_IO_ERROR;
-
-		block = B_LENDIAN_TO_HOST_INT32(indirectBlocks[index]);
-		ASSERT(block != 0);
-		if (_count) {
-			*_count = 1;
-			uint32 nextBlock = block;
-			while (++index < kIndirectsPerBlock
-				&& indirectBlocks[index] == ++nextBlock)
-				(*_count)++;
-		}
-	} else if ((index -= kIndirectsPerBlock) < kIndirectsPerBlock2) {
-		// double indirect blocks
-		CachedBlock cached(fVolume);
-		uint32* indirectBlocks = (uint32*)cached.SetTo(B_LENDIAN_TO_HOST_INT32(
-			fStream->double_indirect));
-		if (indirectBlocks == NULL)
-			return B_IO_ERROR;
-
-		uint32 indirectIndex = B_LENDIAN_TO_HOST_INT32(indirectBlocks[index 
-			/ kIndirectsPerBlock]);
-		if (indirectIndex == 0) {
-			// a sparse indirect block
-			block = 0;
-		} else {
-			indirectBlocks = (uint32*)cached.SetTo(indirectIndex);
-			if (indirectBlocks == NULL)
-				return B_IO_ERROR;
-
-			block = B_LENDIAN_TO_HOST_INT32(
-				indirectBlocks[index & (kIndirectsPerBlock - 1)]);
-			if (_count) {
-				*_count = 1;
-				uint32 nextBlock = block;
-				while (((++index & (kIndirectsPerBlock - 1)) != 0)
-					&& indirectBlocks[index & (kIndirectsPerBlock - 1)]
-						== ++nextBlock)
-					(*_count)++;
-			}
-		}
-		ASSERT(block != 0);
-	} else if ((index -= kIndirectsPerBlock2) < kIndirectsPerBlock3) {
-		// triple indirect blocks
-		CachedBlock cached(fVolume);
-		uint32* indirectBlocks = (uint32*)cached.SetTo(B_LENDIAN_TO_HOST_INT32(
-			fStream->triple_indirect));
-		if (indirectBlocks == NULL)
-			return B_IO_ERROR;
-
-		uint32 indirectIndex = B_LENDIAN_TO_HOST_INT32(indirectBlocks[index
-			/ kIndirectsPerBlock2]);
-		if (indirectIndex == 0) {
-			// a sparse indirect block
-			block = 0;
-		} else {
-			indirectBlocks = (uint32*)cached.SetTo(indirectIndex);
-			if (indirectBlocks == NULL)
-				return B_IO_ERROR;
-
-			indirectIndex = B_LENDIAN_TO_HOST_INT32(
-				indirectBlocks[(index / kIndirectsPerBlock) & (kIndirectsPerBlock - 1)]);
-			if (indirectIndex == 0) {
-				// a sparse indirect block
-				block = 0;
-			} else {
-				indirectBlocks = (uint32*)cached.SetTo(indirectIndex);
-				if (indirectBlocks == NULL)
-					return B_IO_ERROR;
-
-				block = B_LENDIAN_TO_HOST_INT32(
-					indirectBlocks[index & (kIndirectsPerBlock - 1)]);
-				if (_count) {
-					*_count = 1;
-					uint32 nextBlock = block;
-					while (((++index & (kIndirectsPerBlock - 1)) != 0)
-						&& indirectBlocks[index & (kIndirectsPerBlock - 1)]
-							== ++nextBlock)
-						(*_count)++;
-				}
-			}
-		}
-		ASSERT(block != 0);
+	if (index < kMaxDirect) {
+		blocks = fStream->direct;
+		blockCount = kMaxDirect;
 	} else {
-		// Outside of the possible data stream
-		ERROR("ext2: block outside datastream!\n");
-		return B_ERROR;
+		blocks = NULL;
+		blockCount = kIndirectsPerBlock;
+		if (index < kMaxIndirect) {
+			index -= kMaxDirect;
+			indirectBlock = fStream->indirect;
+			width = 1;
+		} else if (index < kMaxDoubleIndirect) {
+			index -= kMaxIndirect;
+			indirectBlock = fStream->double_indirect;
+			width = kIndirectsPerBlock;
+		} else if (index - kMaxDoubleIndirect < kIndirectsPerBlock3) {
+			index -= kMaxDoubleIndirect;
+			indirectBlock = fStream->triple_indirect;
+			width = kIndirectsPerBlock2;
+		} else {
+			// Outside of the possible data stream
+			ERROR("ext2: block outside datastream!\n");
+			return B_ERROR;
+		}
+	}
+
+	CachedBlock cached(fVolume);
+	while (width != 0) {
+		if (indirectBlock == 0) {
+			block = 0;
+			if (_count != NULL) {
+				const uint32 left = width * kIndirectsPerBlock - index;
+				*_count = min_c(left, numBlocks - fileBlock);
+			}
+			return B_OK;
+		}
+
+		blocks = (const uint32*)cached.SetTo(
+			B_LENDIAN_TO_HOST_INT32(indirectBlock));
+		if (blocks == NULL)
+			return B_IO_ERROR;
+		if (width == 1)
+			break;
+
+		indirectBlock = blocks[index / width];
+		index %= width;
+		width /= kIndirectsPerBlock;
+	}
+
+	block = B_LENDIAN_TO_HOST_INT32(blocks[index]);
+	if (_count != NULL) {
+		uint32 count = 1;
+		while (index + count < blockCount
+			&& B_LENDIAN_TO_HOST_INT32(blocks[index + count])
+				== (block == 0 ? 0 : block + count)) {
+			count++;
+		}
+		*_count = min_c(count, numBlocks - fileBlock);
 	}
 
 	TRACE("FindBlock(offset %" B_PRIdOFF "): %" B_PRIu64" %" B_PRIu32 "\n", offset,
@@ -179,12 +141,26 @@ DataStream::FindBlock(off_t offset, fsblock_t& block, uint32 *_count)
 status_t
 DataStream::Enlarge(Transaction& transaction, off_t& numBlocks)
 {
+	fUsedBlocks = 0;
+	status_t status = _Enlarge(transaction, numBlocks);
+	if (status == B_OK && fAllocated > 0) {
+		// some of the blocks for block numbers were there already
+		status = fVolume->FreeBlocks(transaction, fAllocatedPos, fAllocated);
+		fAllocated = 0;
+	}
+
+	numBlocks = fUsedBlocks;
+	return status;
+}
+
+
+status_t
+DataStream::_Enlarge(Transaction& transaction, off_t targetBlocks)
+{
 	TRACE("DataStream::Enlarge(): current size: %" B_PRIdOFF ", target size: %"
-		B_PRIdOFF "\n", fNumBlocks, numBlocks);
-	
-	off_t targetBlocks = numBlocks;
-	fWaiting = _BlocksNeeded(numBlocks);
-	numBlocks = fWaiting;
+		B_PRIdOFF "\n", fNumBlocks, targetBlocks);
+
+	fWaiting = _BlocksNeeded(targetBlocks);
 
 	status_t status;
 
@@ -258,9 +234,16 @@ DataStream::Shrink(Transaction& transaction, off_t& numBlocks)
 	fFreeStart = 0;
 	fFreeCount = 0;
 	fRemovedBlocks = 0;
+	fUsedBlocks = 0;
 
-	off_t oldNumBlocks = fNumBlocks;
 	off_t blocksToRemove = fNumBlocks - numBlocks;
+
+	if (blocksToRemove <= 0) {
+		// Only the last block gets shorter. (If the file ends where its direct
+		// or indirect blocks end, there is no next indirect block to look at.)
+		numBlocks = 0;
+		return B_OK;
+	}
 
 	status_t status;
 
@@ -274,7 +257,7 @@ DataStream::Shrink(Transaction& transaction, off_t& numBlocks)
 
 		if (fRemovedBlocks == blocksToRemove) {
 			fNumBlocks -= fRemovedBlocks;
-			numBlocks = _BlocksNeeded(oldNumBlocks);
+			numBlocks = fUsedBlocks;
 
 			return _PerformFree(transaction);
 		}
@@ -290,7 +273,7 @@ DataStream::Shrink(Transaction& transaction, off_t& numBlocks)
 
 		if (fRemovedBlocks == blocksToRemove) {
 			fNumBlocks -= fRemovedBlocks;
-			numBlocks = _BlocksNeeded(oldNumBlocks);
+			numBlocks = fUsedBlocks;
 
 			return _PerformFree(transaction);
 		}
@@ -306,7 +289,7 @@ DataStream::Shrink(Transaction& transaction, off_t& numBlocks)
 
 		if (fRemovedBlocks == blocksToRemove) {
 			fNumBlocks -= fRemovedBlocks;
-			numBlocks = _BlocksNeeded(oldNumBlocks);
+			numBlocks = fUsedBlocks;
 
 			return _PerformFree(transaction);
 		}
@@ -320,7 +303,7 @@ DataStream::Shrink(Transaction& transaction, off_t& numBlocks)
 	}
 
 	fNumBlocks -= fRemovedBlocks;
-	numBlocks = _BlocksNeeded(oldNumBlocks);
+	numBlocks = fUsedBlocks;
 
 	return _PerformFree(transaction);
 }
@@ -355,8 +338,8 @@ DataStream::_BlocksNeeded(off_t numBlocks)
 							/ kIndirectsPerBlock2;
 					} else {
 						blocksNeeded += (numBlocks - kMaxDoubleIndirect - 1)
-							/ kIndirectsPerBlock - (fNumBlocks 
-								- kMaxDoubleIndirect - 1) / kIndirectsPerBlock;
+							/ kIndirectsPerBlock2 - (fNumBlocks
+								- kMaxDoubleIndirect - 1) / kIndirectsPerBlock2;
 					}
 				}
 			}
@@ -378,8 +361,10 @@ DataStream::_GetBlock(Transaction& transaction, uint32& blockNum)
 		uint32 blockGroup = (fAllocatedPos - fFirstBlock)
 			/ fVolume->BlocksPerGroup();
 		
-		status_t status = fVolume->AllocateBlocks(transaction, 1, fWaiting,
-			blockGroup, fAllocatedPos, fAllocated);
+		status_t status = fVolume->AllocateBlocks(transaction, 1,
+			max_c(fWaiting, 1), blockGroup, fAllocatedPos, fAllocated);
+			// (in a file with holes, more of the blocks for block numbers can
+			// be missing than expected)
 		if (status != B_OK) {
 			ERROR("DataStream::_GetBlock(): AllocateBlocks() failed()\n");
 			return status;
@@ -387,7 +372,7 @@ DataStream::_GetBlock(Transaction& transaction, uint32& blockNum)
 		if (fAllocatedPos > UINT_MAX)
 			return B_FILE_TOO_LARGE;
 
-		fWaiting -= fAllocated;
+		fWaiting -= min_c(fWaiting, fAllocated);
 
 		TRACE("DataStream::_GetBlock(): newAllocated: %" B_PRIu32 ", newpos: %"
 			B_PRIu64 ", newwaiting: %" B_PRIu32 "\n", fAllocated,
@@ -395,6 +380,7 @@ DataStream::_GetBlock(Transaction& transaction, uint32& blockNum)
 	}
 
 	fAllocated--;
+	fUsedBlocks++;
 	blockNum = (uint32)fAllocatedPos++;
 
 	return B_OK;
@@ -614,6 +600,13 @@ DataStream::_MarkBlockForRemoval(Transaction& transaction, uint32* block)
 	uint32 blockNum = B_LENDIAN_TO_HOST_INT32(*block);
 	*block = 0;
 
+	if (blockNum == 0) {
+		// a hole
+		return B_OK;
+	}
+
+	fUsedBlocks++;
+
 	if (blockNum != fFreeStart + fFreeCount) {
 		if (fFreeCount != 0) {
 			status_t status = fVolume->FreeBlocks(transaction, fFreeStart,
@@ -662,6 +655,12 @@ DataStream::_FreeBlocks(Transaction& transaction, uint32* block, off_t start,
 		", %c, %d)\n", block, start, end, freeParent ? 't' : 'f', recursion);
 
 	uint32 blockNum = B_LENDIAN_TO_HOST_INT32(*block);
+
+	if (blockNum == 0) {
+		// a hole
+		fRemovedBlocks += end - start;
+		return B_OK;
+	}
 
 	if (freeParent) {
 		status_t status = _MarkBlockForRemoval(transaction, block);

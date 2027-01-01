@@ -50,6 +50,9 @@ public:
 									{ return fNumInodes; }
 			uint32				NumGroups() const
 									{ return fNumGroups; }
+			uint32				NumGroupDescriptorBlocks() const
+									{ return (fNumGroups + fGroupsPerBlock - 1)
+										/ fGroupsPerBlock; }
 			fsblock_t			NumBlocks() const
 									{ return fSuperBlock.NumBlocks(
 										Has64bitFeature()); }
@@ -141,6 +144,8 @@ public:
 
 	static	status_t			Identify(int fd, ext2_super_block* superBlock);
 
+			void				ListenToTransaction(Transaction& transaction);
+
 			// TransactionListener functions
 			void				TransactionDone(bool success);
 			void				RemovedFromTransaction();
@@ -151,6 +156,7 @@ private:
 	static	uint32				_UnsupportedReadOnlyFeatures(
 									ext2_super_block& superBlock);
 			uint32				_GroupDescriptorBlock(uint32 blockIndex);
+			bool*				_GroupsAreValid(uint32 blockIndex) const;
 			uint16				_GroupCheckSum(ext2_block_group *group,
 									int32 index);
 			void				_SuperBlockChecksumSeed();
@@ -177,6 +183,8 @@ private:
 			off_t				fFreeBlocks;
 			uint32				fFreeInodes;
 			uint32				fGroupsPerBlock;
+			bool				fIsListening;
+				// to the current transaction
 			uint8**				fGroupBlocks;
 			uint32				fInodesPerBlock;
 			uint16				fGroupDescriptorSize;

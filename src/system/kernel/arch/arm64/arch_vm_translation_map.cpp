@@ -103,14 +103,12 @@ arch_vm_translation_map_init_post_area(kernel_args* args)
 {
 	dprintf("arch_vm_translation_map_init_post_area\n");
 
-	// Create an area covering the physical map area.
-	void* address = (void*) KERNEL_PMAP_BASE;
-	area_id area = vm_create_null_area(VMAddressSpace::KernelID(), "physical map area", &address,
-		B_EXACT_ADDRESS, KERNEL_PMAP_SIZE, 0);
+	// The physical map area is outside of the kernel's address space, so there
+	// cannot be an area for it: see is_in_physical_map() in vm.cpp.
 
 	if (args->arch_args.uart.kind[0] != 0) {
 		// debug uart is already mapped by the efi loader
-		address = (void*)args->arch_args.uart.regs.start;
+		void* address = (void*)args->arch_args.uart.regs.start;
 		area_id area = vm_create_null_area(VMAddressSpace::KernelID(),
 			"debug uart map area", &address, B_EXACT_ADDRESS,
 			ROUNDUP(args->arch_args.uart.regs.size, B_PAGE_SIZE), 0);

@@ -193,7 +193,7 @@ public:
 	bool					busy_io : 1;
 	bool					accessed : 1;
 	bool					modified : 1;
-	uint8					_unused : 1;
+	bool					writeback : 1;
 
 	uint8					usage_count;
 
@@ -334,9 +334,8 @@ vm_page::vm_page()
 	SetCacheRef(NULL);
 
 	InitState(PAGE_STATE_FREE);
-	busy = busy_io = false;
+	busy = busy_io = writeback = false;
 	accessed = modified = false;
-	_unused = 0;
 	usage_count = 0;
 
 	fWiredCount = 0;

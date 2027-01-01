@@ -28,19 +28,18 @@ public:
 			status_t			Lookup(uint32 hash, int indirections,
 									DirectoryIterator**	iterator,
 									bool& detachRoot);
-			bool				HasCollision() { return fHasCollision; }
-						
-			status_t			GetNext(uint32& offset);
 
-			uint32				BlocksNeededForNewEntry();
+			status_t			GetNext(uint32& offset);
+			void				Restart();
+
+			bool				IsFull() const;
 			status_t			InsertEntry(Transaction& transaction,
-									uint32 hash, off_t block,
-									off_t newBlocksPos, bool hasCollision);
-private:
-								HTreeEntryIterator(uint32 block,
-									uint32 blockSize, Inode* directory,
-									HTreeEntryIterator* parent,
+									uint32 hash, uint32 block,
 									bool hasCollision);
+private:
+								HTreeEntryIterator(fsblock_t block,
+									uint32 blockSize, Inode* directory,
+									HTreeEntryIterator* parent);
 
 			ext2_htree_tail*	_HTreeEntryTail(uint8* block) const;
 			uint32				_Checksum(uint8* block) const;
@@ -51,13 +50,18 @@ private:
 			Volume*				fVolume;
 			status_t			fInitStatus;
 
-			bool				fHasCollision;
+			uint32				fHash;
+				// the one that was looked up
 			uint16				fLimit, fCount;
 			uint16				fFirstEntry;
 			uint16				fCurrentEntry;
 
 			uint32				fBlockSize;
 			fsblock_t			fBlockNum;
+
+			uint16				fStartEntry;
+			fsblock_t			fStartBlockNum;
+				// where Lookup() found the hash
 
 			HTreeEntryIterator*	fParent;
 			HTreeEntryIterator*	fChild;

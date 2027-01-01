@@ -14,6 +14,15 @@
 #endif
 
 
+/*!	Set by the VFS in the open mode of an attribute, together with O_TRUNC, for
+	fs_write_attr(): a single write at the start follows, and replaces the
+	attribute. A file system that can do that in one step does not have to
+	truncate it before; nobody will see it empty then.
+	Any other file system can ignore this.
+*/
+#define O_REPLACE_ATTRIBUTE		0x40000000
+
+
 /*!	Converts a given open mode (e.g. O_RDONLY) into access modes (e.g. R_OK).
  */
 static inline int

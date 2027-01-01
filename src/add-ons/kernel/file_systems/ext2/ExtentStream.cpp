@@ -64,6 +64,10 @@ ExtentStream::FindBlock(off_t offset, fsblock_t& block, uint32 *_count)
 		return B_BAD_DATA;
 	}
 
+	// where a hole behind the last extent of a leaf ends
+	fileblock_t endIndex
+		= (fSize + fVolume->BlockSize() - 1) >> fVolume->BlockShift();
+
 	CachedBlock cached(fVolume);
 	while (stream->extent_header.Depth() != 0) {
 		TRACE("FindBlock() depth %d\n",
@@ -76,6 +80,10 @@ ExtentStream::FindBlock(off_t offset, fsblock_t& block, uint32 *_count)
 		}
 		TRACE("FindBlock() getting index %" B_PRId32 " at %" B_PRIu64 "\n",
 			i - 1, stream->extent_index[i - 1].PhysicalBlock());
+		if (i < stream->extent_header.NumEntries()
+			&& stream->extent_index[i].LogicalBlock() < endIndex) {
+			endIndex = stream->extent_index[i].LogicalBlock();
+		}
 		stream = (ext2_extent_stream *)cached.SetTo(
 			stream->extent_index[i - 1].PhysicalBlock());
 		if (stream == NULL)
@@ -90,40 +98,24 @@ ExtentStream::FindBlock(off_t offset, fsblock_t& block, uint32 *_count)
 		}
 	}
 
-	// find the extend following the one that should contain the logical block
-	int32 extentIndex;
-	if (stream->extent_header.NumEntries() > 7) {
-		// binary search when enough entries
-		int32 low = 0;
-		int32 high = stream->extent_header.NumEntries() - 1;
-		while (low < high) {
-			int32 middle = (high + low + 1) / 2;
-			if (stream->extent_entries[middle].LogicalBlock() > index)
-				high = middle - 1;
-			else
-				low = middle;
-		}
-
-		extentIndex = low + 1;
-	} else {
-		extentIndex = stream->extent_header.NumEntries();
-		for (int32 i = 0; i < stream->extent_header.NumEntries(); i++) {
-			if (stream->extent_entries[i].LogicalBlock() > index) {
-				extentIndex = i;
-				break;
-			}
-		}
+	// Find the first extent starting strictly after index. The result can
+	// be zero even in a full leaf when the file begins with a hole.
+	int32 extentIndex = 0;
+	int32 end = stream->extent_header.NumEntries();
+	while (extentIndex < end) {
+		int32 middle = (extentIndex + end) / 2;
+		if (stream->extent_entries[middle].LogicalBlock() <= index)
+			extentIndex = middle + 1;
+		else
+			end = middle;
 	}
-
-	fileblock_t logicalEndIndex
-		= (fSize + fVolume->BlockSize() - 1) >> fVolume->BlockShift();
 
 	if (extentIndex == 0) {
 		// sparse block at the beginning of the stream
 		block = 0;
 		if (_count != NULL) {
 			*_count = stream->extent_header.NumEntries() == 0
-				? logicalEndIndex - index
+				? endIndex - index
 				: stream->extent_entries[0].LogicalBlock() - index;
 		}
 		TRACE("FindBlock() sparse block index %" B_PRIu64 " at beginning of "
@@ -141,13 +133,14 @@ ExtentStream::FindBlock(off_t offset, fsblock_t& block, uint32 *_count)
 		block = 0;
 		if (_count != NULL) {
 			*_count = stream->extent_header.NumEntries() == extentIndex
-				? logicalEndIndex - index
+				? endIndex - index
 				: stream->extent_entries[extentIndex].LogicalBlock() - index;
 		}
 		return B_OK;
 	}
 
-	block = extent.PhysicalBlock() + diff;
+	// What was allocated, but never written, is zero
+	block = extent.IsUnwritten() ? 0 : extent.PhysicalBlock() + diff;
 	if (_count != NULL)
 		*_count = extent.Length() - diff;
 
@@ -164,8 +157,14 @@ ExtentStream::Enlarge(Transaction& transaction, off_t& numBlocks)
 	TRACE("Enlarge(): current size: %" B_PRIdOFF ", target size: %" B_PRIdOFF
 		"\n", fNumBlocks, numBlocks);
 	
+	// Other systems can allocate blocks behind the end of a file
 	off_t targetBlocks = numBlocks;
-	numBlocks = targetBlocks - fNumBlocks;
+	off_t freed;
+	status_t status = _FreeBlocks(transaction, fNumBlocks, freed);
+	if (status != B_OK)
+		return status;
+
+	numBlocks = targetBlocks - fNumBlocks - freed;
 	uint32 allocated = 0;
 
 	while (fNumBlocks < targetBlocks) {
@@ -214,6 +213,8 @@ ExtentStream::Enlarge(Transaction& transaction, off_t& numBlocks)
 			TRACE("Enlarge() last %" B_PRIu64 " allocatedPos %" B_PRIu64 "\n",
 				last.PhysicalBlock() + last.Length(), fAllocatedPos);
 			if (last.PhysicalBlock() + last.Length() == fAllocatedPos
+				&& last.LogicalBlock() + last.Length() == fNumBlocks
+				&& !last.IsUnwritten()
 				&& (last.Length() + allocated) <= EXT2_EXTENT_MAX_LENGTH) {
 				if (stream != fStream) {
 					stream = (ext2_extent_stream *)cached.SetToWritable(
@@ -273,7 +274,7 @@ ExtentStream::Enlarge(Transaction& transaction, off_t& numBlocks)
 				TRACE("Enlarge() new root depth %d\n",
 					fStream->extent_header.Depth());
 				fStream->extent_header.SetNumEntries(1);
-				fStream->extent_index[0].SetLogicalBlock(0);
+				// (the logical block is the one of the first entry already)
 				fStream->extent_index[0].SetPhysicalBlock(newBlock);
 				stream->extent_header.SetMaxEntries((fVolume->BlockSize()
 					- sizeof(ext2_extent_header)) / sizeof(ext2_extent_index));
@@ -286,11 +287,18 @@ ExtentStream::Enlarge(Transaction& transaction, off_t& numBlocks)
 
 			if (level < 0)
 				stream = fStream;
+			else {
+				stream = (ext2_extent_stream *)cached.SetToWritable(
+					transaction, path[level]);
+				if (stream == NULL)
+					return B_IO_ERROR;
+			}
 
 			uint16 depth = stream->extent_header.Depth();
 			while (depth > 1) {
 				TRACE("Enlarge() adding an index block at depth %d\n", depth);
-				fsblock_t newBlock = path[level];
+				fsblock_t newBlock = level >= 0
+					? path[level] : fStream->extent_index[0].PhysicalBlock();
 				uint32 _allocated;
 				status_t status = fVolume->AllocateBlocks(transaction, 1, 1,
 					blockGroup, newBlock, _allocated);
@@ -305,7 +313,7 @@ ExtentStream::Enlarge(Transaction& transaction, off_t& numBlocks)
 				stream->extent_index[index].SetPhysicalBlock(newBlock);
 				stream->extent_header.SetNumEntries(index + 1);
 				fInode->SetExtentChecksum(stream);
-				path[level++] = newBlock;
+				path[++level] = newBlock;
 
 				depth = stream->extent_header.Depth() - 1;
 				TRACE("Enlarge() init index block %" B_PRIu64 " at depth %d\n",
@@ -400,66 +408,91 @@ ExtentStream::Shrink(Transaction& transaction, off_t& numBlocks)
 	TRACE("DataStream::Shrink(): current size: %" B_PRIdOFF ", target size: %"
 		B_PRIdOFF "\n", fNumBlocks, numBlocks);
 
-	off_t targetBlocks = numBlocks;
-	numBlocks = fNumBlocks - targetBlocks;
+	const off_t targetBlocks = numBlocks;
+	status_t status = _FreeBlocks(transaction, targetBlocks, numBlocks);
+	if (status == B_OK)
+		fNumBlocks = targetBlocks;
 
-	while (targetBlocks < fNumBlocks) {
+	return status;
+}
+
+
+/*!	Frees all blocks of the file from \a firstBlock on, wherever it ends, and what
+	is not needed of the tree then. There can be holes anywhere.
+	\param _freed Set to the number of blocks that were freed.
+*/
+status_t
+ExtentStream::_FreeBlocks(Transaction& transaction, off_t firstBlock,
+	off_t& _freed)
+{
+	_freed = 0;
+
+	while (true) {
 		ext2_extent_stream *stream = fStream;
 		if (_CheckHeader(stream, false, -1) != B_OK)
 			return B_BAD_DATA;
-		fsblock_t path[stream->extent_header.Depth()];
-	
-		// search for the leaf
+		fsblock_t path[EXT2_EXTENT_MAX_DEPTH];
+
+		// search for the last leaf
 		CachedBlock cached(fVolume);
 		int32 level = -1;
-		for (; stream->extent_header.Depth() != 0;) {
+		while (stream->extent_header.Depth() != 0) {
 			int32 depth = stream->extent_header.Depth();
 			int32 lastIndex = stream->extent_header.NumEntries() - 1;
-			TRACE("Shrink() depth %d\n", stream->extent_header.Depth());
-			TRACE("Shrink() getting index %" B_PRId32 " at %" B_PRIu64 "\n",
-				lastIndex, stream->extent_index[lastIndex].PhysicalBlock());
+			TRACE("_FreeBlocks() getting index %" B_PRId32 " at %" B_PRIu64
+				"\n", lastIndex,
+				stream->extent_index[lastIndex].PhysicalBlock());
 			path[++level] = stream->extent_index[lastIndex].PhysicalBlock();
-			stream = (ext2_extent_stream *)cached.SetToWritable(transaction, 
-				path[level]);
+			stream = (ext2_extent_stream *)cached.SetTo(path[level]);
 			if (stream == NULL)
 				return B_IO_ERROR;
 			if (_CheckHeader(stream, true, depth - 1) != B_OK)
 				return B_BAD_DATA;
 		}
-		
+
 		int32 index = stream->extent_header.NumEntries() - 1;
-		status_t status = B_OK;
-		while (index >= 0 && targetBlocks < fNumBlocks) {
-			ext2_extent_entry &last = stream->extent_entries[index];
-			if (last.LogicalBlock() + last.Length() < targetBlocks) {
-				status = B_BAD_DATA;
+		if (index < 0 && stream == fStream)
+			return B_OK;
+		if (index >= 0) {
+			const ext2_extent_entry& last = stream->extent_entries[index];
+			if ((off_t)last.LogicalBlock() + last.Length() <= firstBlock)
+				return B_OK;
+		}
+
+		if (stream != fStream) {
+			stream = (ext2_extent_stream *)cached.SetToWritable(transaction,
+				path[level]);
+			if (stream == NULL)
+				return B_IO_ERROR;
+		}
+
+		for (; index >= 0; index--) {
+			ext2_extent_entry& last = stream->extent_entries[index];
+			const off_t start = last.LogicalBlock();
+			const uint32 oldLength = last.Length();
+			if (start + oldLength <= firstBlock)
+				break;
+
+			const uint32 newLength = start < firstBlock ? firstBlock - start : 0;
+			TRACE("_FreeBlocks() free block %" B_PRIu64 " length %" B_PRIu32
+				"\n", last.PhysicalBlock() + newLength, oldLength - newLength);
+			status_t status = fVolume->FreeBlocks(transaction,
+				last.PhysicalBlock() + newLength, oldLength - newLength);
+			if (status != B_OK)
+				return status;
+
+			_freed += oldLength - newLength;
+			if (newLength != 0) {
+				last.SetLength(newLength, last.IsUnwritten());
 				break;
 			}
-			uint16 length = min_c(last.Length(), fNumBlocks - targetBlocks);
-			fsblock_t block = last.PhysicalBlock() + last.Length() - length;
-			TRACE("Shrink() free block %" B_PRIu64 " length %d\n", block,
-				length); 
-			status = fVolume->FreeBlocks(transaction, block, length);
-			if (status != B_OK)
-				break;
-			fNumBlocks -= length;
-			stream->extent_entries[index].SetLength(last.Length() - length);
-			TRACE("Shrink() new length for %" B_PRId32 ": %d\n", index, last.Length());
-			if (last.Length() != 0)
-				break;
-			index--;
-			TRACE("Shrink() next index: %" B_PRId32 "\n", index);
 		}
-		TRACE("Shrink() new entry count: %" B_PRId32 "\n", index + 1);
+		TRACE("_FreeBlocks() new entry count: %" B_PRId32 "\n", index + 1);
 		stream->extent_header.SetNumEntries(index + 1);
 		fInode->SetExtentChecksum(stream);
-		ASSERT(Check());
-		
-		if (status != B_OK)
-			return status;
 
 		while (stream != fStream && stream->extent_header.NumEntries() == 0) {
-			TRACE("Shrink() empty leaf at depth %d\n", 
+			TRACE("_FreeBlocks() empty leaf at depth %d\n",
 				stream->extent_header.Depth());
 			level--;
 			if (level >= 0) {
@@ -477,21 +510,20 @@ ExtentStream::Shrink(Transaction& transaction, off_t& numBlocks)
 			ext2_extent_index &last = stream->extent_index[index];
 			if (last.PhysicalBlock() != path[level + 1])
 				return B_BAD_DATA;
-			status = fVolume->FreeBlocks(transaction, last.PhysicalBlock(), 1);
+			status_t status = fVolume->FreeBlocks(transaction,
+				last.PhysicalBlock(), 1);
 			if (status != B_OK)
 				return status;
-			numBlocks++;
+			_freed++;
 			stream->extent_header.SetNumEntries(index);
 			fInode->SetExtentChecksum(stream);
-			TRACE("Shrink() new entry count: %d\n", index);
+			TRACE("_FreeBlocks() new entry count: %d\n", index);
 		}
 		if (stream == fStream && stream->extent_header.NumEntries() == 0)
 			stream->extent_header.SetDepth(0);
 
 		ASSERT(Check());
 	}
-
-	return B_OK;
 }
 
 

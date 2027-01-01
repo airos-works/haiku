@@ -59,6 +59,7 @@ public:
 			int32		Flags() const { return fNode.Flags(); }
 
 			off_t		Size() const { return fNode.Size(); }
+			off_t		VisibleSize() const;
 			uint64		NumBlocks();
 			void		GetChangeTime(struct timespec *timespec) const
 						{ fNode.GetChangeTime(timespec, fHasExtraAttributes); }
@@ -89,16 +90,23 @@ public:
 							uint32 *_count = NULL);
 			status_t	ReadAt(off_t pos, uint8 *buffer, size_t *length);
 			status_t	WriteAt(Transaction& transaction, off_t pos,
-							const uint8* buffer, size_t* length);
+							const uint8* buffer, size_t* length,
+							bool append = false);
+			status_t	CheckWritable(off_t start, off_t end);
 			status_t	FillGapWithZeros(off_t start, off_t end);
+			void		StartFilling(off_t oldSize);
+			void		StopFilling(off_t filledEnd);
 
 			status_t	Resize(Transaction& transaction, off_t size);
 
 			ext2_inode&	Node() { return fNode; }
 
 			status_t	InitDirectory(Transaction& transaction, Inode* parent);
-
+			status_t	WriteSymLink(Transaction& transaction, const char* path);
+			status_t	CheckEmptyDirectory();
 			status_t	Unlink(Transaction& transaction);
+			status_t	DecrementNumLinks(Transaction& transaction);
+			void		CreationFailed(Transaction& transaction);
 
 	static	status_t	Create(Transaction& transaction, Inode* parent,
 							const char* name, int32 mode, int openMode,
@@ -144,6 +152,7 @@ private:
 							off_t size);
 	
 			status_t	_SetNumBlocks(uint64 numBlocks);
+			status_t	_ClearOnDisk(Transaction& transaction);
 
 			uint32		_InodeChecksum(ext2_inode* inode);
 
@@ -155,6 +164,10 @@ private:
 			uint32		_ExtentChecksum(ext2_extent_stream* stream) const;
 
 			rw_lock		fLock;
+			mutable int64 fFillStart;
+				// the size everybody else still sees while the file grows, see
+				// StartFilling(); otherwise INT64_MAX. Only changed with the
+				// journal locked.
 			::Volume*	fVolume;
 			ino_t		fID;
 			void*		fCache;
@@ -252,10 +265,6 @@ public:
 			TRACEI("Vnode::Publish(): Preparing internal data\n");
 			fInode = inode;
 			fStatus = B_OK;
-
-			cache_add_transaction_listener(volume->BlockCache(),
-				transaction.ID(), TRANSACTION_ABORTED, &_TransactionListener,
-				inode);
 		}
 
 		return status;
@@ -264,18 +273,6 @@ public:
 private:
 	status_t	fStatus;
 	Inode*		fInode;
-
-	// TODO: How to apply coding style here?
-	static void _TransactionListener(int32 id, int32 event, void* _inode)
-	{
-		Inode* inode = (Inode*)_inode;
-
-		if (event == TRANSACTION_ABORTED) {
-			// TODO: Unpublish?
-			panic("Transaction %d aborted, inode %p still exists!\n", (int)id,
-				inode);
-		}
-	}
 };
 
 #endif	// INODE_H

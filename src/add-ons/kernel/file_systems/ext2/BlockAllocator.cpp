@@ -61,7 +61,7 @@ private:
 			void		_AddFreeRange(uint32 start, uint32 length);
 			void		_LockInTransaction(Transaction& transaction);
 			status_t	_InitGroup(Transaction& transaction);
-			bool		_IsSparse();
+			bool		_HasSuperBlock();
 			uint32		_FirstFreeBlock();
 			void		_SetBlockBitmapChecksum(BitmapBlock& block);
 			bool		_VerifyBlockBitmapChecksum(BitmapBlock& block);
@@ -127,7 +127,9 @@ AllocationBlockGroup::Initialize(Volume* volume, uint32 blockGroup,
 	fVolume = volume;
 	fBlockGroup = blockGroup;
 	fNumBits = numBits;
-	fStart = blockGroup * numBits + fVolume->FirstDataBlock();
+	fStart = (fsblock_t)blockGroup * fVolume->BlocksPerGroup()
+		+ fVolume->FirstDataBlock();
+		// (the last group can be smaller than the others)
 
 	status_t status = fVolume->GetBlockGroup(blockGroup, &fGroupDescriptor);
 	if (status != B_OK)
@@ -144,6 +146,18 @@ AllocationBlockGroup::Initialize(Volume* volume, uint32 blockGroup,
 		fFreeBits = fGroupDescriptor->FreeBlocks(fVolume->Has64bitFeature());
 		fLargestLength = fFreeBits;
 		fLargestStart = _FirstFreeBlock();
+		if (fLargestStart + fLargestLength != fNumBits) {
+			// There is something in it that we don't know about
+			ERROR("Group %" B_PRIu32 " is not initialized, and has %" B_PRIu32
+				" of %" B_PRIu32 " blocks free: not used\n", fBlockGroup,
+				fFreeBits, fNumBits);
+			fLargestStart = 0;
+			fLargestLength = 0;
+		}
+		fPreviousFreeBits = fFreeBits;
+		fPreviousFirstFree = fFirstFree;
+		fPreviousLargestStart = fLargestStart;
+		fPreviousLargestLength = fLargestLength;
 		TRACE("Group %" B_PRIu32 " is uninit\n", fBlockGroup);
 		return B_OK;
 	}
@@ -230,7 +244,9 @@ AllocationBlockGroup::Allocate(Transaction& transaction, fsblock_t _start,
 		return B_BAD_VALUE;
 
 	_LockInTransaction(transaction);
-	_InitGroup(transaction);
+	status_t status = _InitGroup(transaction);
+	if (status != B_OK)
+		return status;
 
 	BitmapBlock block(fVolume, fNumBits);
 
@@ -436,6 +452,8 @@ AllocationBlockGroup::_LockInTransaction(Transaction& transaction)
 	}
 
 	mutex_unlock(&fLock);
+
+	fVolume->ListenToTransaction(transaction);
 }
 
 
@@ -449,12 +467,16 @@ AllocationBlockGroup::_InitGroup(Transaction& transaction)
 
 	TRACE("AllocationBlockGroup::_InitGroup() initing\n");
 
-	BitmapBlock blockBitmap(fVolume, fNumBits);
+	// What is behind the last block has to be marked as used
+	const uint32 numBits = fVolume->BlockSize() * 8;
+	BitmapBlock blockBitmap(fVolume, numBits);
 	if (!blockBitmap.SetToWritable(transaction, fBitmapBlock))
 		return B_ERROR;
 
-	blockBitmap.Mark(0, _FirstFreeBlock(), true);
 	blockBitmap.Unmark(0, fNumBits, true);
+	blockBitmap.Mark(0, _FirstFreeBlock(), true);
+	if (fNumBits < numBits)
+		blockBitmap.Mark(fNumBits, numBits - fNumBits, true);
 	
 	fGroupDescriptor->SetFlags(flags & ~EXT2_BLOCK_GROUP_BLOCK_UNINIT);
 	_SetBlockBitmapChecksum(blockBitmap);
@@ -480,45 +502,38 @@ AllocationBlockGroup::_InitGroup(Transaction& transaction)
 }
 
 
+/*!	Whether this group has a copy of the super block and the group descriptors. */
 bool
-AllocationBlockGroup::_IsSparse()
+AllocationBlockGroup::_HasSuperBlock()
 {
-	if (fBlockGroup <= 1)
-		return true;
-	if (fBlockGroup & 0x1)
-		return false;
-
-	uint32 i = fBlockGroup;
-	while (i % 7 == 0)
-		i /= 7;
-	if (i == 1)
+	if (fBlockGroup <= 1 || (fVolume->SuperBlock().ReadOnlyFeatures()
+			& EXT2_READ_ONLY_FEATURE_SPARSE_SUPER) == 0)
 		return true;
 
-	i = fBlockGroup;
-	while (i % 5 == 0)
-		i /= 5;
-	if (i == 1)
-		return true;
-
-	i = fBlockGroup;
-	while (i % 3 == 0)
-		i /= 3;
-	if (i == 1)
-		return true;
+	// the powers of 3, 5, and 7
+	for (uint32 base = 3; base <= 7; base += 2) {
+		uint32 i = fBlockGroup;
+		while (i % base == 0)
+			i /= base;
+		if (i == 1)
+			return true;
+	}
 
 	return false;
 }
 
 
+/*!	Returns the first block a group can have free that is not initialized yet. */
 uint32
 AllocationBlockGroup::_FirstFreeBlock()
 {
+	if (!_HasSuperBlock())
+		return 0;
+
 	uint32 first = 1;
-	if (_IsSparse())
-		first = 0;
-	else if (!fVolume->HasMetaGroupFeature()) {
+	if (!fVolume->HasMetaGroupFeature()) {
 		first += fVolume->SuperBlock().ReservedGDTBlocks();
-		first += fVolume->NumGroups();
+		first += fVolume->NumGroupDescriptorBlocks();
 	}
 	return first;
 }
@@ -567,6 +582,7 @@ AllocationBlockGroup::TransactionDone(bool success)
 	} else {
 		TRACE("AllocationBlockGroup::TransactionDone(): The transaction "
 			"failed, restoring to previous state\n");
+		// (the volume takes care of the group descriptor)
 		fFreeBits = fPreviousFreeBits;
 		fFirstFree = fPreviousFirstFree;
 		fLargestStart = fPreviousLargestStart;
@@ -862,7 +878,7 @@ BlockAllocator::Free(Transaction& transaction, fsblock_t start, uint32 length)
 
 	TRACE("BlockAllocator::Free(): Freeing from group %" B_PRIu32 ": 0-%"
 		B_PRIu64 " \n", group, end % fBlocksPerGroup);
-	return fGroups[group].Free(transaction, 0, (end + 1) % fBlocksPerGroup);
+	return fGroups[group].Free(transaction, 0, end % fBlocksPerGroup + 1);
 }
 
 

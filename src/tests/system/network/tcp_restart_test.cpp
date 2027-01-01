@@ -98,11 +98,8 @@ test(in_addr_t local, const char* name)
 		"no second server while the first one listens");
 
 	close(first);
-	if (local != INADDR_ANY) {
-		// (binding to all addresses has always been allowed then)
-		check(start_server(address, false) < 0 && errno == EADDRINUSE,
-			"no second server without SO_REUSEADDR");
-	}
+	check(start_server(address, false) < 0 && errno == EADDRINUSE,
+		"no second server without SO_REUSEADDR");
 
 	int second = start_server(address, true);
 	check(second >= 0, "second server while the old connection is open");
@@ -146,6 +143,17 @@ main()
 		close(server);
 		check(start_server(address, true) < 0 && errno == EADDRINUSE,
 			"no server on the port of a connection without SO_REUSEADDR");
+		address.sin_addr.s_addr = htonl(INADDR_ANY);
+		check(start_server(address, false) < 0 && errno == EADDRINUSE,
+			"wildcard bind conflicts with the active connection");
+		close(client);
+		char byte;
+		check(read(accepted, &byte, 1) == 0, "client closed the connection");
+		close(accepted);
+		server = start_server(address, false);
+		check(server >= 0, "wildcard server can restart after both ends close");
+		if (server >= 0)
+			close(server);
 	} else
 		check(false, "server without SO_REUSEADDR");
 

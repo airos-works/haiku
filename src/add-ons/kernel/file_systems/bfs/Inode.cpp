@@ -242,7 +242,8 @@ InodeAllocator::~InodeAllocator()
 				fTransaction->RemoveListener(fInode->fTree);
 			fTransaction->RemoveListener(fInode);
 
-			remove_vnode(volume->FSVolume(), fInode->ID());
+			if (!volume->IsInitializing())
+				remove_vnode(volume->FSVolume(), fInode->ID());
 		} else
 			volume->Free(*fTransaction, fRun);
 	}
@@ -1524,8 +1525,9 @@ Inode::WriteAttribute(Transaction& transaction, const char* name, int32 type,
 		// initializing the index failed - it will just update the live
 		// queries in this case
 		if (pos < length || (uint64)pos < (uint64)oldLength) {
+			// (an empty attribute has no key)
 			status = index.Update(transaction, name, type, oldData, oldLength,
-				indexBuffer, length, this);
+				length > 0 ? indexBuffer : NULL, length, this);
 			if (status == B_BAD_INDEX)
 				status = B_OK;
 		}
@@ -2389,6 +2391,10 @@ Inode::_AllocateBlockArray(Transaction& transaction, block_run& run,
 	size in the double indirect range, \a rest is set to the number of blocks
 	that need to be shaved off the run and the function returns.
 
+	If this fails, \a rest is the number of blocks at the end of \a run that
+	did not become part of the stream: the caller has to free them. The others
+	are behind the size of the stream, where _ShrinkStream() finds them.
+
 	If the physical stream size ends up larger than \a targetSize, the stream
 	size is set to the target file size.
 */
@@ -2401,7 +2407,7 @@ Inode::_AddBlockRun(Transaction& transaction, data_stream* dataStream,
 	_StreamChanged();
 
 	if (rest)
-		*rest = 0;
+		*rest = run.Length();
 
 	bool cutSize = targetSize < dataStream->Size()
 		+ (run.Length() << fVolume->BlockShift());
@@ -2432,6 +2438,8 @@ Inode::_AddBlockRun(Transaction& transaction, data_stream* dataStream,
 				+ run.Length() * fVolume->BlockSize());
 			dataStream->size = cutSize ? HOST_ENDIAN_TO_BFS_INT64(targetSize)
 				: dataStream->max_direct_range;
+			if (rest)
+				*rest = 0;
 			return B_OK;
 		}
 	}
@@ -2500,6 +2508,8 @@ Inode::_AddBlockRun(Transaction& transaction, data_stream* dataStream,
 				+ (run.Length() << fVolume->BlockShift()));
 			dataStream->size = cutSize ? HOST_ENDIAN_TO_BFS_INT64(targetSize)
 				: dataStream->max_indirect_range;
+			if (rest)
+				*rest = 0;
 			return B_OK;
 		}
 	}
@@ -2564,19 +2574,22 @@ Inode::_AddBlockRun(Transaction& transaction, data_stream* dataStream,
 		CachedBlock cached(fVolume);
 		CachedBlock cachedDirect(fVolume);
 		block_run* array = NULL;
-		uint32 runLength = run.Length();
+		const uint32 runLength = run.Length();
+		status = B_OK;
 
 		while (run.length != 0) {
 			// get the indirect array block
 			if (array == NULL) {
 				uint32 block = indirectIndex / runsPerBlock;
-				if (block >= doubleIndirectBlockLength)
-					return EFBIG;
+				if (block >= doubleIndirectBlockLength) {
+					status = EFBIG;
+					break;
+				}
 
 				status = cached.SetTo(fVolume->ToBlock(
 					dataStream->double_indirect) + block);
 				if (status != B_OK)
-					return status;
+					break;
 
 				array = (block_run*)cached.Block();
 			}
@@ -2590,14 +2603,14 @@ Inode::_AddBlockRun(Transaction& transaction, data_stream* dataStream,
 						array[indirectIndex % runsPerBlock],
 						dataStream->double_indirect.Length(), false);
 					if (status != B_OK)
-						return status;
+						break;
 				}
 
 				status = cachedDirect.SetToWritable(transaction,
 					fVolume->ToBlock(array[indirectIndex
 						% runsPerBlock]) + index / runsPerBlock);
 				if (status != B_OK)
-					return status;
+					break;
 
 				block_run* runs = (block_run*)cachedDirect.Block();
 
@@ -2615,6 +2628,9 @@ Inode::_AddBlockRun(Transaction& transaction, data_stream* dataStream,
 				} while ((++index % runsPerBlock) != 0 && run.length);
 			} while ((index % runsPerArray) != 0 && run.length);
 
+			if (status != B_OK)
+				break;
+
 			if (index == runsPerArray)
 				index = 0;
 			if (++indirectIndex % runsPerBlock == 0) {
@@ -2623,9 +2639,15 @@ Inode::_AddBlockRun(Transaction& transaction, data_stream* dataStream,
 			}
 		}
 
+		// (If this failed, a part of the run may be in the arrays already)
 		dataStream->max_double_indirect_range = HOST_ENDIAN_TO_BFS_INT64(
 			dataStream->MaxDoubleIndirectRange()
-			+ (runLength << fVolume->BlockShift()));
+			+ ((runLength - run.Length()) << fVolume->BlockShift()));
+		if (rest)
+			*rest = run.Length();
+		if (status != B_OK)
+			return status;
+
 		dataStream->size = cutSize ? HOST_ENDIAN_TO_BFS_INT64(targetSize)
 			: dataStream->max_double_indirect_range;
 
@@ -2633,6 +2655,24 @@ Inode::_AddBlockRun(Transaction& transaction, data_stream* dataStream,
 	}
 
 	RETURN_ERROR(EFBIG);
+}
+
+
+/*!	Frees the last \a length blocks of \a run, which was just allocated and did
+	not get into a stream. This matters although the caller fails: its
+	transaction can still be finished, see ReleaseFreedBlocks().
+*/
+void
+Inode::_FreeEndOfRun(Transaction& transaction, block_run run, int32 length)
+{
+	if (length <= 0)
+		return;
+
+	status_t status = fVolume->Free(transaction,
+		block_run::Run(run.AllocationGroup(),
+			run.Start() + run.Length() - length, length), FREED_UNUSED);
+	if (status != B_OK)
+		REPORT_ERROR(status);
 }
 
 
@@ -2759,8 +2799,10 @@ Inode::_GrowStream(Transaction& transaction, off_t size)
 
 		int32 rest;
 		status = _AddBlockRun(transaction, data, run, size, &rest);
-		if (status != B_OK)
+		if (status != B_OK) {
+			_FreeEndOfRun(transaction, run, rest);
 			return status;
+		}
 
 		if (rest != 0) {
 			// We've entered the double indirect range, and the number of
@@ -2787,9 +2829,13 @@ Inode::_GrowStream(Transaction& transaction, off_t size)
 
 			// Add what is left of the run: blocksNeeded already counts it
 			// as added, and nothing else would know about its blocks.
-			status = _AddBlockRun(transaction, data, run, size, NULL);
-			if (status != B_OK)
+			status = _AddBlockRun(transaction, data, run, size, &rest);
+			if (status == B_OK && rest != 0)
+				status = B_BAD_VALUE;
+			if (status != B_OK) {
+				_FreeEndOfRun(transaction, run, rest);
 				return status;
+			}
 		}
 	}
 	// update the size of the data stream

@@ -58,6 +58,7 @@ HTree::HTree(Volume* volume, Inode* directory)
 	fIndexed = directory->IsIndexed();
 
 	ext2_super_block superBlock = volume->SuperBlock();
+	fUnsignedHash = superBlock.HasUnsignedHash();
 	fHashSeed[0] = superBlock.HashSeed(0);
 	fHashSeed[1] = superBlock.HashSeed(1);
 	fHashSeed[2] = superBlock.HashSeed(2);
@@ -194,7 +195,7 @@ HTree::_HashLegacy(const char* name, uint8 length)
 	uint32 previous = 0x37abe8f9;
 	
 	for (; length > 0; --length, ++name) {
-		uint32 next = previous + (hash ^ (*name * 7152373));
+		uint32 next = previous + (hash ^ (_Char(*name) * 7152373));
 		
 		if ((next & 0x80000000) != 0)
 			next -= 0x7fffffff;
@@ -378,6 +379,16 @@ HTree::_HashTEA(const char* name, uint8 _length)
 }
 
 
+/*!	Whether the characters of a name count as signed depends on the machine that
+	made the volume, not on the one that uses it.
+*/
+/*inline*/ uint32
+HTree::_Char(char c) const
+{
+	return fUnsignedHash ? (uint32)(uint8)c : (uint32)(int32)(int8)c;
+}
+
+
 void
 HTree::_PrepareBlocksForHash(const char* string, uint32 length, uint32* blocks,
 	uint32 numBlocks)
@@ -393,10 +404,10 @@ HTree::_PrepareBlocksForHash(const char* string, uint32 length, uint32* blocks,
 	uint32 completeIterations = length / 4;
 	
 	for (uint32 i = 0; i < completeIterations; ++i) {
-		uint32 value = (padding << 8) + *(string++);
-		value = (value << 8) + *(string++);
-		value = (value << 8) + *(string++);
-		value = (value << 8) + *(string++);
+		uint32 value = (padding << 8) + _Char(*(string++));
+		value = (value << 8) + _Char(*(string++));
+		value = (value << 8) + _Char(*(string++));
+		value = (value << 8) + _Char(*(string++));
 		blocks[i] = value;
 	}
 	
@@ -405,7 +416,7 @@ HTree::_PrepareBlocksForHash(const char* string, uint32 length, uint32* blocks,
 		
 		uint32 value = padding;
 		for (uint32 i = 0; i < remainingBytes; ++i)
-			value = (value << 8) + *(string++);
+			value = (value << 8) + _Char(*(string++));
 		
 		blocks[completeIterations] = value;
 		

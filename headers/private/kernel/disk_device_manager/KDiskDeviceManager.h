@@ -75,6 +75,7 @@ public:
 		bool* newlyCreated = NULL);
 	status_t DeleteFileDevice(const char *filePath);
 	status_t DeleteFileDevice(partition_id id);
+	void DeleteUnmountedFileDevice(KDiskDevice *device);
 
 	// manager must be locked
 	int32 CountDevices();

@@ -97,6 +97,8 @@ public:
 			status_t		GetDiskSystem(BDiskSystem* system, const char* name);
 
 			partition_id	RegisterFileDevice(const char* filename);
+			partition_id	RegisterFileDevice(const char* filename,
+								bool untilUnmounted);
 				// publishes: /dev/disk/virtual/files/<disk device ID>/raw
 			status_t		UnregisterFileDevice(const char* filename);
 			status_t		UnregisterFileDevice(partition_id device);

@@ -150,6 +150,20 @@ disk_super_block::Initialize(const char* diskName, off_t numBlocks,
 //	#pragma mark -
 
 
+static const struct {
+	const char*	name;
+	uint32		type;
+} kStandardIndices[] = {
+	// every new volume has these
+	{"name", B_STRING_TYPE},
+	{"BEOS:APP_SIG", B_STRING_TYPE},
+	{"last_modified", B_INT64_TYPE},
+	{"size", B_INT64_TYPE}
+};
+static const int32 kNumStandardIndices
+	= sizeof(kStandardIndices) / sizeof(kStandardIndices[0]);
+
+
 Volume::Volume(fs_volume* volume)
 	:
 	fVolume(volume),
@@ -251,6 +265,9 @@ Volume::Mount(const char* deviceName, uint32 flags)
 	if (fJournal == NULL)
 		return B_NO_MEMORY;
 
+	ObjectDeleter<Journal> journalDeleter(fJournal);
+		// has to be gone before the opener closes the block cache
+
 	status_t status = fJournal->InitCheck();
 	if (status < B_OK) {
 		FATAL(("could not initialize journal: %s!\n", strerror(status)));
@@ -313,11 +330,15 @@ Volume::Mount(const char* deviceName, uint32 flags)
 		} else {
 			FATAL(("could not create root node: publish_vnode() failed!\n"));
 			delete fRootNode;
+
+			// We need to wait for the block allocator to finish
+			fBlockAllocator.Uninitialize();
 			return status;
 		}
 	} else {
 		status = B_BAD_VALUE;
 		FATAL(("could not create root node!\n"));
+		delete fRootNode;
 
 		// We need to wait for the block allocator to finish
 		fBlockAllocator.Uninitialize();
@@ -325,6 +346,7 @@ Volume::Mount(const char* deviceName, uint32 flags)
 	}
 
 	// all went fine
+	journalDeleter.Detach();
 	opener.Keep();
 	return B_OK;
 }
@@ -521,6 +543,7 @@ Volume::CreateVolumeID(Transaction& transaction)
 		size_t length = sizeof(id);
 		id = ((uint64_t)rand() << 32) | rand();
 		attr.Write(transaction, cookie, 0, (uint8_t *)&id, &length, NULL);
+		delete cookie;
 	}
 	return status;
 }
@@ -777,12 +800,41 @@ Volume::Initialize(int fd, const char* name, uint32 blockSize,
 	if ((fBlockCache = opener.InitCache(NumBlocks(), fBlockSize)) == NULL)
 		return B_ERROR;
 
+	Inode* indices[kNumStandardIndices] = {};
+
 	fJournal = new(std::nothrow) Journal(this);
-	if (fJournal == NULL || fJournal->InitCheck() < B_OK)
-		RETURN_ERROR(B_ERROR);
+	status_t status = fJournal != NULL ? fJournal->InitCheck() : B_NO_MEMORY;
+	if (status == B_OK)
+		status = _CreateContents(flags, indices);
+	if (status == B_OK)
+		Sync();
 
-	// ready to write data to disk
+	// Nobody unmounts this volume: what is only needed for writing it has to go
+	// here. The journal does its last writes through the block cache.
+	delete fJournal;
+	fJournal = NULL;
 
+	for (int32 i = 0; i < kNumStandardIndices; i++)
+		delete indices[i];
+	delete fIndicesNode;
+	fIndicesNode = NULL;
+	delete fRootNode;
+	fRootNode = NULL;
+
+	opener.RemoveCache(status == B_OK);
+	if (status != B_OK)
+		RETURN_ERROR(status);
+	return B_OK;
+}
+
+
+/*!	Writes everything a new volume has, in one transaction. The inodes of the
+	indices are returned in \a indices, also if this fails; they, and the root
+	nodes must stay until the transaction is over.
+*/
+status_t
+Volume::_CreateContents(uint32 flags, Inode** indices)
+{
 	Transaction transaction(this, 0);
 
 	if (fBlockAllocator.InitializeAndClearBitmap(transaction) < B_OK)
@@ -800,21 +852,14 @@ Volume::Initialize(int fd, const char* name, uint32 blockSize,
 		// The indices root directory will be created automatically
 		// when the standard indices are created (or any other).
 		Index index(this);
-		status = index.Create(transaction, "name", B_STRING_TYPE);
-		if (status < B_OK)
-			return status;
+		for (int32 i = 0; i < kNumStandardIndices; i++) {
+			status = index.Create(transaction, kStandardIndices[i].name,
+				kStandardIndices[i].type);
+			if (status < B_OK)
+				return status;
 
-		status = index.Create(transaction, "BEOS:APP_SIG", B_STRING_TYPE);
-		if (status < B_OK)
-			return status;
-
-		status = index.Create(transaction, "last_modified", B_INT64_TYPE);
-		if (status < B_OK)
-			return status;
-
-		status = index.Create(transaction, "size", B_INT64_TYPE);
-		if (status < B_OK)
-			return status;
+			indices[i] = index.Node();
+		}
 	}
 
 	status = CreateVolumeID(transaction);
@@ -829,13 +874,7 @@ Volume::Initialize(int fd, const char* name, uint32 blockSize,
 	if (status < B_OK)
 		return status;
 
-	status = transaction.Done();
-	if (status < B_OK)
-		return status;
-
-	Sync();
-	opener.RemoveCache(true);
-	return B_OK;
+	return transaction.Done();
 }
 
 

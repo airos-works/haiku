@@ -20,20 +20,6 @@ SEARCH_SOURCE += [ FDirName $(SUBDIR) broster ] ;
 SEARCH_SOURCE += [ FDirName $(SUBDIR) broster testapps ] ;
 SEARCH_SOURCE += [ FDirName $(SUBDIR) common ] ;
 
-# TODO: bonefish: There is no MessageTestAddon.cpp. Remove, if noone uses
-# this.
-#UnitTestLib libmessagetest.so
-#	: MessageTestAddon.cpp
-#		MessageTest.cpp
-#		MessageConstructTest.cpp
-#		MessageDestructTest.cpp
-#		MessageOpAssignTest.cpp
-#		MessageEasyFindTest.cpp
-#		MessageSpeedTest.cpp
-#	: be [ TargetLibstdc++ ]
-#;
-
-
 UnitTestLib libapptest.so
 	: AppKitTestAddon.cpp
 
@@ -88,12 +74,12 @@ UnitTestLib libapptest.so
 		QuitTest.cpp
 
 		# BMessage
-#		MessageTest.cpp
-#		MessageConstructTest.cpp
-#		MessageDestructTest.cpp
-#		MessageOpAssignTest.cpp
-#		MessageEasyFindTest.cpp
-#		MessageSpeedTest.cpp
+		MessageTest.cpp
+		MessageConstructTest.cpp
+		MessageDestructTest.cpp
+		MessageOpAssignTest.cpp
+		MessageEasyFindTest.cpp
+		MessageSpeedTest.cpp
 
 		# BMessageQueue
 		MessageQueueTest.cpp

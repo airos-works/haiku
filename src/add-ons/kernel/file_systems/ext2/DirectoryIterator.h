@@ -55,8 +55,7 @@ protected:
 							bool hasPrevious = true);
 			status_t	_SplitIndexedBlock(Transaction& transaction,
 							const char* name, uint8 nameLength, ino_t id,
-							uint8 type, uint32 newBlocksPos,
-							bool firstSplit = false);
+							uint8 type, bool firstSplit);
 
 			status_t	_NextBlock();
 			off_t		_Offset() { return fLogicalBlock * fBlockSize

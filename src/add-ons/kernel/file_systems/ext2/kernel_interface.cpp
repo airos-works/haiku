@@ -178,15 +178,15 @@ ext2_write_fs_info(fs_volume* _volume, const struct fs_info* info, uint32 mask)
 	if (volume->IsReadOnly())
 		return B_READ_ONLY_DEVICE;
 
-	MutexLocker locker(volume->Lock());
-
 	status_t status = B_BAD_VALUE;
 
 	if (mask & FS_WRITE_FSINFO_NAME) {
 		Transaction transaction(volume->GetJournal());
+			// also locks out everybody else who changes the super block
 		volume->SetName(info->volume_name);
 		status = volume->WriteSuperBlock(transaction);
-		transaction.Done();
+		if (status == B_OK)
+			status = transaction.Done();
 	}
 	return status;
 }
@@ -332,6 +332,59 @@ ext2_read_pages(fs_volume* _volume, fs_vnode* _node, void*,
 }
 
 
+/*!	Like write_file_io_vec_pages(), for a part of a file with holes. A page can
+	have some, or the memory of a mapped file. We don't add blocks in the middle
+	of a file, but if it's all zeros, nothing needs to be written there.
+*/
+static status_t
+write_around_holes(int device, const file_io_vec* fileVecs, size_t fileVecCount,
+	const iovec* vecs, size_t count, uint32& vecIndex, size_t& vecOffset,
+	size_t& _bytes)
+{
+	size_t bytesLeft = _bytes;
+
+	for (size_t i = 0; i < fileVecCount && bytesLeft > 0; i++) {
+		size_t length = (size_t)min_c(fileVecs[i].length, (off_t)bytesLeft);
+		if (fileVecs[i].offset >= 0) {
+			size_t written = length;
+			status_t status = write_file_io_vec_pages(device, &fileVecs[i], 1,
+				vecs, count, &vecIndex, &vecOffset, &written);
+			if (status != B_OK)
+				return status;
+			if (written != length)
+				return B_IO_ERROR;
+
+			bytesLeft -= length;
+			continue;
+		}
+
+		bytesLeft -= length;
+		while (length > 0) {
+			if (vecIndex >= count)
+				return B_BAD_VALUE;
+
+			const uint8* data = (const uint8*)vecs[vecIndex].iov_base
+				+ vecOffset;
+			const size_t size = min_c(length, vecs[vecIndex].iov_len - vecOffset);
+			for (size_t j = 0; j < size; j++) {
+				if (data[j] != 0)
+					return B_UNSUPPORTED;
+			}
+
+			length -= size;
+			vecOffset += size;
+			if (vecOffset == vecs[vecIndex].iov_len) {
+				vecIndex++;
+				vecOffset = 0;
+			}
+		}
+	}
+
+	_bytes -= bytesLeft;
+	return B_OK;
+}
+
+
 static status_t
 ext2_write_pages(fs_volume* _volume, fs_vnode* _node, void*,
 	off_t pos, const iovec* vecs, size_t count, size_t* _numBytes)
@@ -363,9 +416,24 @@ ext2_write_pages(fs_volume* _volume, fs_vnode* _node, void*,
 
 		bool bufferOverflow = status == B_BUFFER_OVERFLOW;
 
+		bool hasHole = false;
+		for (size_t i = 0; i < fileVecCount; i++) {
+			if (fileVecs[i].offset < 0)
+				hasHole = true;
+		}
+
 		size_t bytes = bytesLeft;
-		status = write_file_io_vec_pages(volume->Device(), fileVecs,
-			fileVecCount, vecs, count, &vecIndex, &vecOffset, &bytes);
+		if (hasHole) {
+			status = write_around_holes(volume->Device(), fileVecs,
+				fileVecCount, vecs, count, vecIndex, vecOffset, bytes);
+			if (status != B_OK) {
+				ERROR("inode %" B_PRIdINO ": writing to a hole failed: %s\n",
+					inode->ID(), strerror(status));
+			}
+		} else {
+			status = write_file_io_vec_pages(volume->Device(), fileVecs,
+				fileVecCount, vecs, count, &vecIndex, &vecOffset, &bytes);
+		}
 		if (status != B_OK || !bufferOverflow)
 			break;
 
@@ -406,7 +474,7 @@ ext2_get_file_map(fs_volume* _volume, fs_vnode* _node, off_t offset,
 		// ("offset" can be in the middle of the first block)
 		const uint32 inBlock = offset & (volume->BlockSize() - 1);
 		off_t blockOffset = (block << volume->BlockShift()) + inBlock;
-		uint32 blockLength = volume->BlockSize() * count - inBlock;
+		off_t blockLength = (off_t)volume->BlockSize() * count - inBlock;
 
 		if (index > 0 && (vecs[index - 1].offset
 				== blockOffset - vecs[index - 1].length
@@ -431,7 +499,7 @@ ext2_get_file_map(fs_volume* _volume, fs_vnode* _node, off_t offset,
 
 		offset += blockLength;
 
-		if (offset >= inode->Size() || size <= blockLength) {
+		if (offset >= inode->Size() || (off_t)size <= blockLength) {
 			// We're done!
 			*_count = index;
 			TRACE("ext2_get_file_map for inode %" B_PRIdINO "\n", inode->ID());
@@ -598,7 +666,7 @@ ext2_read_stat(fs_volume* _volume, fs_vnode* _node, struct stat* stat)
 	inode->GetChangeTime(&stat->st_ctim);
 	inode->GetCreationTime(&stat->st_crtim);
 
-	stat->st_size = inode->Size();
+	stat->st_size = inode->VisibleSize();
 	stat->st_blocks = inode->NumBlocks();
 
 	return B_OK;
@@ -628,7 +696,7 @@ ext2_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 			mask, stat) != B_OK)
 		return B_NOT_ALLOWED;
 
-	if ((mask & B_STAT_SIZE) != 0 && inode->Size() != stat->st_size) {
+	if ((mask & B_STAT_SIZE) != 0 && inode->VisibleSize() != stat->st_size) {
 		if (inode->IsDirectory())
 			return B_IS_A_DIRECTORY;
 		if (!inode->IsFile())
@@ -637,17 +705,32 @@ ext2_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 		TRACE("ext2_write_stat: Old size: %ld, new size: %ld\n",
 			(long)inode->Size(), (long)stat->st_size);
 
-		off_t oldSize = inode->Size();
+		// A file that gets longer keeps its old size for everybody else, until
+		// the new part is filled with zeros. (The journal stays locked meanwhile,
+		// which keeps other writes out.)
+		const off_t oldSize = inode->VisibleSize();
+		const bool fill = stat->st_size > oldSize
+			&& (mask & B_STAT_SIZE_INSECURE) == 0;
+		if (fill) {
+			status_t status = inode->CheckWritable(oldSize, oldSize);
+			if (status != B_OK)
+				return status;
+			inode->StartFilling(oldSize);
+		}
 
 		status_t status = inode->Resize(transaction, stat->st_size);
+		if (status == B_OK && fill) {
+			rw_lock_write_unlock(inode->Lock());
+			status = inode->FillGapWithZeros(oldSize, stat->st_size);
+			rw_lock_write_lock(inode->Lock());
+
+			// Aborting the transaction does not adjust the file cache
+			if (status != B_OK)
+				inode->Resize(transaction, oldSize);
+		}
+		inode->StopFilling(status == B_OK ? stat->st_size : oldSize);
 		if (status != B_OK)
 			return status;
-
-		if ((mask & B_STAT_SIZE_INSECURE) == 0) {
-			rw_lock_write_unlock(inode->Lock());
-			inode->FillGapWithZeros(oldSize, inode->Size());
-			rw_lock_write_lock(inode->Lock());
-		}
 
 		updateTime = true;
 	}
@@ -742,8 +825,12 @@ ext2_create(fs_volume* _volume, fs_vnode* _directory, const char* name,
 
 	if ((openMode & O_NOCACHE) != 0) {
 		status = inode->DisableFileCache();
-		if (status != B_OK)
+		if (status != B_OK) {
+			if (created)
+				inode->CreationFailed(transaction);
+			put_vnode(volume->FSVolume(), *_vnodeID);
 			return status;
+		}
 	}
 
 	entry_cache_add(volume->ID(), directory->ID(), name, *_vnodeID);
@@ -751,6 +838,9 @@ ext2_create(fs_volume* _volume, fs_vnode* _directory, const char* name,
 	status = transaction.Done();
 	if (status != B_OK) {
 		entry_cache_remove(volume->ID(), directory->ID(), name);
+		if (created)
+			inode->CreationFailed(transaction);
+		put_vnode(volume->FSVolume(), *_vnodeID);
 		return status;
 	}
 
@@ -793,33 +883,23 @@ ext2_create_symlink(fs_volume* _volume, fs_vnode* _directory, const char* name,
 	if (status != B_OK)
 		return status;
 
-	// TODO: We have to prepare the link before publishing?
+	TRACE("ext2_create_symlink(): Publishing vnode\n");
+	status = publish_vnode(volume->FSVolume(), id, link, &gExt2VnodeOps,
+		link->Mode(), 0);
+	if (status != B_OK) {
+		transaction.Done(false);
+		delete link;
+		return status;
+	}
 
-	size_t length = strlen(path);
-	TRACE("ext2_create_symlink(): Path (%s) length: %d\n", path, (int)length);
-	if (length < EXT2_SHORT_SYMLINK_LENGTH) {
-		strcpy(link->Node().symlink, path);
-		link->Node().SetSize((uint32)length);
-	} else {
-		if (!link->HasFileCache()) {
-			status = link->CreateFileCache();
-			if (status != B_OK)
-				return status;
-		}
-
-		size_t written = length;
-		status = link->WriteAt(transaction, 0, (const uint8*)path, &written);
-		if (status == B_OK && written != length)
-			status = B_IO_ERROR;
+	status = link->WriteSymLink(transaction, path);
+	if (status == B_OK && link->Size() >= EXT2_SHORT_SYMLINK_LENGTH) {
+		// (the file cache needs the vnode)
+		status = link->CreateFileCache();
 	}
 
 	if (status == B_OK)
 		status = link->WriteBack(transaction);
-
-	TRACE("ext2_create_symlink(): Publishing vnode\n");
-	publish_vnode(volume->FSVolume(), id, link, &gExt2VnodeOps,
-		link->Mode(), 0);
-	put_vnode(volume->FSVolume(), id);
 
 	if (status == B_OK) {
 		entry_cache_add(volume->ID(), directory->ID(), name, id);
@@ -830,6 +910,11 @@ ext2_create_symlink(fs_volume* _volume, fs_vnode* _directory, const char* name,
 		else
 			entry_cache_remove(volume->ID(), directory->ID(), name);
 	}
+	if (status != B_OK) {
+		link->CreationFailed(transaction);
+	}
+
+	put_vnode(volume->FSVolume(), id);
 	TRACE("ext2_create_symlink(): Done\n");
 
 	return status;
@@ -872,6 +957,8 @@ ext2_unlink(fs_volume* _volume, fs_vnode* _directory, const char* name)
 	if (status != B_OK)
 		return status;
 
+	ObjectDeleter<DirectoryIterator> iteratorDeleter(directoryIterator);
+
 	ino_t id;
 	status = directoryIterator->FindEntry(name, &id);
 	if (status != B_OK)
@@ -883,6 +970,9 @@ ext2_unlink(fs_volume* _volume, fs_vnode* _directory, const char* name)
 		status = vnode.Get(&inode);
 		if (status != B_OK)
 			return status;
+
+		if (inode->IsDirectory())
+			return B_IS_A_DIRECTORY;
 
 		inode->WriteLockInTransaction(transaction);
 
@@ -952,6 +1042,8 @@ ext2_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 		CachedBlock cached(volume);
 
 		ino_t parentID = newDirectory->ID();
+		if (parentID == oldID)
+			return B_BAD_VALUE;
 		ino_t oldDirID = oldDirectory->ID();
 
 		do {
@@ -1026,6 +1118,18 @@ ext2_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 				: B_NOT_A_DIRECTORY;
 		}
 
+		// a directory cannot replace the one it is in
+		if (existent == oldDirectory)
+			return B_DIRECTORY_NOT_EMPTY;
+
+		existent->WriteLockInTransaction(transaction);
+
+		if (existent->IsDirectory()) {
+			status = existent->CheckEmptyDirectory();
+			if (status != B_OK)
+				return status;
+		}
+
 		// TODO: Perhaps we have to revert this in case of error?
 		status = newIterator->ChangeEntry(transaction, oldID, fileType);
 		if (status != B_OK)
@@ -1034,6 +1138,10 @@ ext2_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 		status = existent->Unlink(transaction);
 		if (status != B_OK)
 			ERROR("Error while unlinking existing destination\n");
+		if (status == B_OK && existent->IsDirectory())
+			status = newDirectory->DecrementNumLinks(transaction);
+		if (status != B_OK)
+			return status;
 
 		entry_cache_remove(volume->ID(), newDirectory->ID(), newName);
 
@@ -1082,7 +1190,7 @@ ext2_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 		inodeIterator.ChangeEntry(transaction, newDirectory->ID(),
 			(uint8)EXT2_TYPE_DIRECTORY);
 		// Decrement hardlink count on the source folder
-		status = oldDirectory->Unlink(transaction);
+		status = oldDirectory->DecrementNumLinks(transaction);
 		if (status != B_OK)
 			ERROR("Error while decrementing hardlink count on the source folder\n");
 		// Increment hardlink count on the destination folder
@@ -1212,14 +1320,11 @@ ext2_write(fs_volume* _volume, fs_vnode* _node, void* _cookie, off_t pos,
 
 	file_cookie* cookie = (file_cookie*)_cookie;
 
-	if ((cookie->open_mode & O_APPEND) != 0)
-		pos = inode->Size();
-
 	TRACE("ext2_write(): Creating transaction\n");
 	Transaction transaction;
 
 	status_t status = inode->WriteAt(transaction, pos, (const uint8*)buffer,
-		_length);
+		_length, (cookie->open_mode & O_APPEND) != 0);
 	if (status == B_OK)
 		status = transaction.Done();
 	if (status == B_OK) {
@@ -1291,7 +1396,7 @@ ext2_read_link(fs_volume *_volume, fs_vnode *_node, char *buffer,
 	size_t bytesToCopy = std::min(static_cast<size_t>(inode->Size()),
 		*_bufferSize);
 
-	if (inode->Size() > EXT2_SHORT_SYMLINK_LENGTH) {
+	if (inode->Size() >= EXT2_SHORT_SYMLINK_LENGTH) {
 		if (!inode->HasFileCache())
 			return B_BAD_DATA;
 		status_t result = inode->ReadAt(0, reinterpret_cast<uint8*>(buffer),
@@ -1331,20 +1436,24 @@ ext2_create_dir(fs_volume* _volume, fs_vnode* _directory, const char* name,
 	Transaction transaction(volume->GetJournal());
 
 	ino_t id;
+	Inode* inode;
 	status = Inode::Create(transaction, directory, name,
-		S_DIRECTORY | (mode & S_IUMSK), 0, EXT2_TYPE_DIRECTORY, NULL, &id);
+		S_DIRECTORY | (mode & S_IUMSK), 0, EXT2_TYPE_DIRECTORY, NULL, &id,
+		&inode);
 	if (status != B_OK)
 		return status;
-
-	put_vnode(volume->FSVolume(), id);
 
 	entry_cache_add(volume->ID(), directory->ID(), name, id);
 
 	status = transaction.Done();
 	if (status != B_OK) {
 		entry_cache_remove(volume->ID(), directory->ID(), name);
+		inode->CreationFailed(transaction);
+		put_vnode(volume->FSVolume(), id);
 		return status;
 	}
+
+	put_vnode(volume->FSVolume(), id);
 
 	notify_entry_created(volume->ID(), directory->ID(), name, id);
 
@@ -1379,6 +1488,8 @@ ext2_remove_dir(fs_volume* _volume, fs_vnode* _directory, const char* name)
 	if (status != B_OK)
 		return status;
 
+	ObjectDeleter<DirectoryIterator> iteratorDeleter(directoryIterator);
+
 	ino_t id;
 	status = directoryIterator->FindEntry(name, &id);
 	if (status != B_OK)
@@ -1390,13 +1501,20 @@ ext2_remove_dir(fs_volume* _volume, fs_vnode* _directory, const char* name)
 	if (status != B_OK)
 		return status;
 
+	if (!inode->IsDirectory())
+		return B_NOT_A_DIRECTORY;
+
 	inode->WriteLockInTransaction(transaction);
+
+	status = inode->CheckEmptyDirectory();
+	if (status != B_OK)
+		return status;
 
 	status = inode->Unlink(transaction);
 	if (status != B_OK)
 		return status;
 
-	status = directory->Unlink(transaction);
+	status = directory->DecrementNumLinks(transaction);
 	if (status != B_OK)
 		return status;
 

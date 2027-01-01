@@ -155,7 +155,21 @@ BDiskDeviceRoster::RegisterFileDevice(const char* filename)
 {
 	if (!filename)
 		return B_BAD_VALUE;
-	return _kern_register_file_device(filename);
+	return RegisterFileDevice(filename, false);
+}
+
+
+/*!	Like RegisterFileDevice(const char*), but with \a untilUnmounted a new
+	device goes away by itself when its last volume was unmounted. A device
+	that exists already stays as it is then.
+*/
+partition_id
+BDiskDeviceRoster::RegisterFileDevice(const char* filename,
+	bool untilUnmounted)
+{
+	if (!filename)
+		return B_BAD_VALUE;
+	return _kern_register_file_device(filename, untilUnmounted);
 }
 
 

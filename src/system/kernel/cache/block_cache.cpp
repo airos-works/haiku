@@ -136,7 +136,7 @@ typedef DoublyLinkedList<cached_block,
 
 
 struct cache_notification : DoublyLinkedListLinkImpl<cache_notification> {
-	static inline void* operator new(size_t size);
+	static inline void* operator new(size_t size) throw();
 	static inline void operator delete(void* block);
 
 	int32			transaction_id;
@@ -163,7 +163,7 @@ typedef DoublyLinkedList<cache_listener,
 static object_cache* sCacheNotificationCache;
 
 void*
-cache_notification::operator new(size_t size)
+cache_notification::operator new(size_t size) throw()
 {
 	// We can't really know whether something is a cache_notification or a
 	// cache_listener at runtime, so we just use one object_cache for both
@@ -1204,6 +1204,46 @@ write_blocks_in_previous_transaction(block_cache* cache,
 	}
 
 	return writer.Write();
+}
+
+
+/*!	Writes the blocks to their places that the parent transaction changed, and
+	the current sub transaction has discarded. The parent is about to end, and
+	counts as written without these blocks, as they are dropped from the cache.
+	As long as the sub transaction is not done, they are still in use, though:
+	without this, a crash would leave them as they were before the parent.
+*/
+static status_t
+write_discarded_blocks_of_parent(block_cache* cache,
+	cache_transaction* transaction)
+{
+	cached_block* block = transaction->first_block;
+	for (; block != NULL; block = block->transaction_next) {
+		if (!block->discard || !block->in_parent)
+			continue;
+
+		ASSERT(block->previous_transaction == NULL);
+
+		// Only the owner of the transaction, who called us, could change the
+		// block, or take it out of the transaction
+		iovec vec;
+		vec.iov_base = block->parent_data != NULL
+			? block->parent_data : block->current_data;
+		vec.iov_len = cache->block_size;
+		rw_lock_write_unlock(&cache->lock);
+		const ssize_t written = writev_pos(cache->fd,
+			block->block_number * cache->block_size, &vec, 1);
+		const status_t error = errno;
+		rw_lock_write_lock(&cache->lock);
+
+		if (written != (ssize_t)cache->block_size) {
+			TRACE_ALWAYS("could not write back discarded block %" B_PRIdOFF
+				": %s\n", block->block_number, strerror(error));
+			return written < 0 && error != 0 ? error : B_IO_ERROR;
+		}
+	}
+
+	return B_OK;
 }
 
 
@@ -3680,13 +3720,14 @@ cache_end_transaction(void* _cache, int32 id,
 	if (status != B_OK)
 		return status;
 
-	notify_transaction_listeners(cache, transaction, TRANSACTION_ENDED);
-
 	if (hook != NULL
 		&& add_transaction_listener(cache, transaction, TRANSACTION_WRITTEN,
 			hook, data) != B_OK) {
 		return B_NO_MEMORY;
 	}
+
+	// Nothing can fail anymore
+	notify_transaction_listeners(cache, transaction, TRANSACTION_ENDED);
 
 	T(Action("end", cache, transaction));
 
@@ -3813,27 +3854,30 @@ cache_detach_sub_transaction(void* _cache, int32 id,
 	if (!transaction->has_sub_transaction)
 		return B_BAD_VALUE;
 
-	// iterate through all blocks and free the unchanged original contents
-
-	status_t status = write_blocks_in_previous_transaction(cache, transaction);
-	if (status != B_OK)
-		return status;
-
 	// create a new transaction for the sub transaction
 	cache_transaction* newTransaction = new(std::nothrow) cache_transaction;
 	if (newTransaction == NULL)
 		return B_NO_MEMORY;
+	ObjectDeleter<cache_transaction> newTransactionDeleter(newTransaction);
 
+	status_t status = write_blocks_in_previous_transaction(cache, transaction);
+	if (status == B_OK)
+		status = write_discarded_blocks_of_parent(cache, transaction);
+	if (status == B_OK && hook != NULL) {
+		status = add_transaction_listener(cache, transaction,
+			TRANSACTION_WRITTEN, hook, data);
+	}
+	if (status != B_OK)
+		return status;
+
+	// Nothing can fail anymore
+	newTransactionDeleter.Detach();
 	newTransaction->id = atomic_add(&cache->next_transaction_id, 1);
 	T(Detach(cache, transaction, newTransaction));
 
 	notify_transaction_listeners(cache, transaction, TRANSACTION_ENDED);
 
-	if (add_transaction_listener(cache, transaction, TRANSACTION_WRITTEN, hook,
-			data) != B_OK) {
-		delete newTransaction;
-		return B_NO_MEMORY;
-	}
+	// iterate through all blocks and free the unchanged original contents
 
 	// The blocks are counted here: a block that the parent discarded and the
 	// sub transaction uses again is no longer one of the parent's, though it

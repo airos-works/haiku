@@ -732,11 +732,20 @@ Volume::MessageReceived(BMessage* message)
 		}
 
 		case kHandleNodeMonitorEvents:
-			if (fListener != NULL) {
-				if (system_time() >= fNodeMonitorEventHandleTime)
-					fListener->VolumeNodeMonitorEventOccurred(this);
+		{
+			// A timer can arrive early, or another change may have moved
+			// the deadline. Keep a single timer for the whole batch.
+			bigtime_t remaining = fNodeMonitorEventHandleTime - system_time();
+			if (remaining > 0 && BMessageRunner::StartSending(this, message,
+					remaining, 1) == B_OK) {
+				break;
 			}
+
+			fNodeMonitorEventHandleTime = 0;
+			if (fListener != NULL)
+				fListener->VolumeNodeMonitorEventOccurred(this);
 			break;
+		}
 
 		default:
 			BHandler::MessageReceived(message);
@@ -970,11 +979,18 @@ Volume::_QueueNodeMonitorEvent(const BString& name, bool wasCreated)
 	fPendingNodeMonitorEvents.Add(event);
 	eventsLock.Unlock();
 
-	fNodeMonitorEventHandleTime
-		= system_time() + kNodeMonitorEventHandlingDelay;
+	bool timerPending = fNodeMonitorEventHandleTime != 0;
+	fNodeMonitorEventHandleTime = system_time() + kNodeMonitorEventHandlingDelay;
+	if (timerPending)
+		return;
+
 	BMessage message(kHandleNodeMonitorEvents);
-	BMessageRunner::StartSending(this, &message, kNodeMonitorEventHandlingDelay,
-		1);
+	if (BMessageRunner::StartSending(this, &message, kNodeMonitorEventHandlingDelay,
+			1) != B_OK) {
+		fNodeMonitorEventHandleTime = 0;
+		if (fListener != NULL)
+			fListener->VolumeNodeMonitorEventOccurred(this);
+	}
 }
 
 

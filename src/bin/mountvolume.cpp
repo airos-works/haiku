@@ -460,6 +460,7 @@ MountVolume::ArgvReceived(int32 argc, char** argv)
 			continue;
 
 		partition_id id = -1;
+		bool isRegistered = false;
 		BDiskDevice device;
 		BPartition* partition;
 
@@ -469,13 +470,19 @@ MountVolume::ArgvReceived(int32 argc, char** argv)
 					!= B_OK)
 				continue;
 		} else {
-			// a file with this name exists, so try to mount it
-			id = roster.RegisterFileDevice(path.Path());
+			// A file with this name exists, so try to mount it. If someone has
+			// registered it before, it is not ours to remove. Otherwise nobody
+			// will need it anymore after it was unmounted.
+			isRegistered
+				= roster.GetFileDeviceForPath(path.Path(), &device) == B_OK;
+			id = isRegistered
+				? device.ID() : roster.RegisterFileDevice(path.Path(), true);
 			if (id < 0)
 				continue;
 
 			if (roster.GetPartitionWithID(id, &device, &partition) != B_OK) {
-				roster.UnregisterFileDevice(id);
+				if (!isRegistered)
+					roster.UnregisterFileDevice(id);
 				continue;
 			}
 		}
@@ -496,7 +503,7 @@ MountVolume::ArgvReceived(int32 argc, char** argv)
 
 			// remove from list
 			mountVisitor.toMount.erase(name);
-		} else if (id >= 0)
+		} else if (id >= 0 && !isRegistered)
 			roster.UnregisterFileDevice(id);
 	}
 

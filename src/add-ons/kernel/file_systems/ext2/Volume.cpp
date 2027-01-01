@@ -79,6 +79,7 @@ Volume::Volume(fs_volume* volume)
 	fInodeAllocator(this),
 	fJournalInode(NULL),
 	fFlags(0),
+	fIsListening(false),
 	fGroupBlocks(NULL),
 	fRootNode(NULL)
 {
@@ -520,11 +521,22 @@ Volume::GetBlockGroup(int32 index, ext2_block_group** _group)
 		if (block == NULL)
 			return B_IO_ERROR;
 
-		fGroupBlocks[blockIndex] = (uint8*)malloc(fBlockSize);
+		fGroupBlocks[blockIndex] = (uint8*)malloc(fBlockSize
+			+ fGroupsPerBlock * sizeof(bool));
 		if (fGroupBlocks[blockIndex] == NULL)
 			return B_NO_MEMORY;
 
 		memcpy(fGroupBlocks[blockIndex], block, fBlockSize);
+
+		// This is only checked here: who allocates something changes the group
+		// in memory without our lock, and its checksum at last.
+		bool* valid = _GroupsAreValid(blockIndex);
+		for (uint32 i = 0; i < fGroupsPerBlock; i++) {
+			ext2_block_group* group = (ext2_block_group*)
+				(fGroupBlocks[blockIndex] + i * fGroupDescriptorSize);
+			valid[i] = !HasChecksumFeature() || group->checksum
+				== _GroupCheckSum(group, blockIndex * fGroupsPerBlock + i);
+		}
 
 		TRACE("group [%" B_PRId32 "]: inode table %" B_PRIu64 "\n", index,
 			((ext2_block_group*)(fGroupBlocks[blockIndex] + blockOffset
@@ -533,11 +545,7 @@ Volume::GetBlockGroup(int32 index, ext2_block_group** _group)
 
 	*_group = (ext2_block_group*)(fGroupBlocks[blockIndex]
 		+ blockOffset * fGroupDescriptorSize);
-	if (HasChecksumFeature()
-		&& (*_group)->checksum != _GroupCheckSum(*_group, index)) {
-		return B_BAD_DATA;
-	}
-	return B_OK;
+	return _GroupsAreValid(blockIndex)[blockOffset] ? B_OK : B_BAD_DATA;
 }
 
 
@@ -577,6 +585,16 @@ Volume::WriteBlockGroup(Transaction& transaction, int32 index)
 	// TODO: Write copies
 
 	return B_OK;
+}
+
+
+/*!	Whether the checksums of the group descriptors in a block were right when it
+	was read. This is behind the block in memory.
+*/
+bool*
+Volume::_GroupsAreValid(uint32 blockIndex) const
+{
+	return (bool*)(fGroupBlocks[blockIndex] + fBlockSize);
 }
 
 
@@ -655,6 +673,11 @@ Volume::AllocateBlocks(Transaction& transaction, uint32 minimum, uint32 maximum,
 
 	fFreeBlocks -= length;
 
+	// The block cache may still have changed contents of these blocks, from when
+	// they held block numbers of another file. It must not write them over the
+	// data that the file cache is going to write there.
+	block_cache_discard(fBlockCache, start, length);
+
 	return WriteSuperBlock(transaction);
 }
 
@@ -705,6 +728,8 @@ status_t
 Volume::WriteSuperBlock(Transaction& transaction)
 {
 	TRACE("Volume::WriteSuperBlock()\n");
+	ListenToTransaction(transaction);
+
 	fSuperBlock.SetFreeBlocks(fFreeBlocks, Has64bitFeature());
 	fSuperBlock.SetFreeInodes(fFreeInodes);
 	// TODO: Rest of fields that can be modified
@@ -804,13 +829,44 @@ Volume::Identify(int fd, ext2_super_block* superBlock)
 }
 
 
+/*!	To be called before the super block or a group descriptor is changed in
+	memory: if the transaction fails, these changes are taken back, too.
+	The journal must be locked.
+*/
+void
+Volume::ListenToTransaction(Transaction& transaction)
+{
+	if (fIsListening)
+		return;
+
+	fIsListening = true;
+	transaction.AddListener(this);
+}
+
+
 void
 Volume::TransactionDone(bool success)
 {
-	if (!success) {
-		status_t status = LoadSuperBlock();
-		if (status != B_OK)
-			panic("Failed to reload ext2 superblock.\n");
+	if (success)
+		return;
+
+	status_t status = LoadSuperBlock();
+	if (status != B_OK)
+		panic("Failed to reload ext2 superblock.\n");
+
+	// All that is in memory is read again: that is not much, and it is rare
+	MutexLocker _(fLock);
+
+	for (uint32 i = 0; i < NumGroupDescriptorBlocks(); i++) {
+		if (fGroupBlocks[i] == NULL)
+			continue;
+
+		CachedBlock cached(this);
+		const uint8* block = cached.SetTo(_GroupDescriptorBlock(i));
+		if (block == NULL)
+			panic("Failed to reload ext2 group descriptors.\n");
+		else
+			memcpy(fGroupBlocks[i], block, fBlockSize);
 	}
 }
 
@@ -818,5 +874,5 @@ Volume::TransactionDone(bool success)
 void
 Volume::RemovedFromTransaction()
 {
-	// TODO: Does it make a difference?
+	fIsListening = false;
 }

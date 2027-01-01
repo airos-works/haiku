@@ -858,6 +858,7 @@ dosfs_release_vnode(fs_volume* volume, fs_vnode* vnode, bool reenter)
 	free(fatNode);
 
 	rw_lock_destroy(&bsdNode->v_vnlock->haikuRW);
+	rw_lock_destroy(&bsdNode->v_size_lock.haikuRW);
 
 	free(bsdNode);
 
@@ -914,6 +915,7 @@ dosfs_remove_vnode(fs_volume* volume, fs_vnode* vnode, bool reenter)
 
 	locker.Detach();
 	rw_lock_destroy(&bsdNode->v_vnlock->haikuRW);
+	rw_lock_destroy(&bsdNode->v_size_lock.haikuRW);
 
 	free(bsdNode);
 
@@ -1177,6 +1179,17 @@ dosfs_get_file_map(fs_volume* volume, fs_vnode* vnode, off_t position, size_t le
 }
 
 
+/*! fcntl() with F_SETFL: only O_APPEND makes a difference here. */
+static status_t
+dosfs_set_flags(fs_volume* volume, fs_vnode* vnode, void* cookie, int flags)
+{
+	FileCookie* fatCookie = reinterpret_cast<FileCookie*>(cookie);
+	fatCookie->fMode = (fatCookie->fMode & ~O_APPEND) | (flags & O_APPEND);
+
+	return B_OK;
+}
+
+
 static status_t
 dosfs_fsync(fs_volume* volume, fs_vnode* vnode, bool dataOnly)
 {
@@ -1195,13 +1208,17 @@ _dosfs_fsync(struct vnode* bsdNode)
 	msdosfsmount* fatVolume = reinterpret_cast<msdosfsmount*>(bsdVolume->mnt_data);
 	denode* fatNode = reinterpret_cast<denode*>(bsdNode->v_data);
 
-	ReadLocker locker(bsdNode->v_vnlock->haikuRW);
-
 	status_t status = B_OK;
 	if (bsdNode->v_cache != NULL) {
+		// Writing the pages locks the node for reading itself. We must not do so
+		// here as well: a thread that waits for the write lock would get between.
 		PRINT("fsync:  file_cache_sync\n");
 		status = file_cache_sync(bsdNode->v_cache);
-	} else {
+	}
+
+	ReadLocker locker(bsdNode->v_vnlock->haikuRW);
+
+	if (bsdNode->v_cache == NULL) {
 		status = sync_clusters(bsdNode);
 	}
 
@@ -1773,7 +1790,7 @@ dosfs_rstat(fs_volume* volume, fs_vnode* vnode, struct stat* stat)
 
 	stat->st_gid = fatVolume->pm_gid;
 
-	stat->st_size = fatNode->de_FileSize;
+	stat->st_size = bsdNode->v_type == VREG ? visible_size(bsdNode) : fatNode->de_FileSize;
 
 	stat->st_blksize = FAT_IO_SIZE;
 
@@ -1786,9 +1803,51 @@ dosfs_rstat(fs_volume* volume, fs_vnode* vnode, struct stat* stat)
 
 	fattime2timespec(fatNode->de_CDate, fatNode->de_CTime, fatNode->de_CHun, 1, &stat->st_crtim);
 
-	stat->st_blocks = howmany(fatNode->de_FileSize, DEV_BSIZE);
+	stat->st_blocks = howmany(stat->st_size, DEV_BSIZE);
 
 	RETURN_ERROR(status);
+}
+
+
+/*! Changes the size of a regular file, whose v_size_lock and node lock must be write locked.
+	The caller has to adjust the file cache after it has unlocked the node.
+	If growing the file, detrunc will call deextend, which tries to zero out the new
+	clusters. We use the v_resizing flag to disable writes during detrunc to prevent that,
+	because using file_cache_write while the node is locked can cause a deadlock.
+	The caller has to clear the new clusters instead.
+	We also disable writes in the case of shrinking the file because, unlike the detrunc
+	call in create or open, which always truncate to zero, the new size will most likely not be
+	a multiple of cluster size, so detrunc will want to zero out the end of the last cluster.
+*/
+static status_t
+set_file_size(msdosfsmount* fatVolume, struct vnode* bsdNode, off_t size)
+{
+	denode* fatNode = reinterpret_cast<denode*>(bsdNode->v_data);
+
+	bsdNode->v_resizing = true;
+	rw_lock_write_lock(&fatVolume->pm_fatlock.haikuRW);
+	status_t status = B_FROM_POSIX_ERROR(detrunc(fatNode, static_cast<u_long>(size), 0, NOCRED));
+	rw_lock_write_unlock(&fatVolume->pm_fatlock.haikuRW);
+	bsdNode->v_resizing = false;
+
+	return status;
+}
+
+
+/*! Takes back what set_file_size() added, after it could not be filled. v_size_lock must still be
+	write locked, the node must not be locked.
+*/
+static void
+undo_growth(msdosfsmount* fatVolume, struct vnode* bsdNode, off_t size)
+{
+	rw_lock_write_lock(&bsdNode->v_vnlock->haikuRW);
+	status_t status = set_file_size(fatVolume, bsdNode, size);
+	if (status == B_OK)
+		status = file_cache_set_size(bsdNode->v_cache, size);
+	rw_lock_write_unlock(&bsdNode->v_vnlock->haikuRW);
+
+	if (status != B_OK)
+		REPORT_ERROR(status);
 }
 
 
@@ -1802,6 +1861,7 @@ dosfs_wstat(fs_volume* volume, fs_vnode* vnode, const struct stat* stat, uint32 
 
 	FUNCTION_START("inode %" B_PRIu64 ", @ %p\n", fatNode->de_inode, bsdNode);
 
+	WriteLocker sizeLocker(bsdNode->v_size_lock.haikuRW, false, (statMask & B_STAT_SIZE) != 0);
 	WriteLocker locker(bsdNode->v_vnlock->haikuRW);
 
 	bool hasWriteAccess = _dosfs_access(bsdVolume, bsdNode, W_OK) == B_OK;
@@ -1816,7 +1876,6 @@ dosfs_wstat(fs_volume* volume, fs_vnode* vnode, const struct stat* stat, uint32 
 	if (bsdNode->v_vflag & VV_ROOT)
 		RETURN_ERROR(B_BAD_VALUE);
 
-	off_t previousSize = fatNode->de_FileSize;
 	status_t status = B_OK;
 
 	if ((statMask & B_STAT_SIZE) != 0) {
@@ -1836,35 +1895,37 @@ dosfs_wstat(fs_volume* volume, fs_vnode* vnode, const struct stat* stat, uint32 
 		if (stat->st_size >= MSDOSFS_FILESIZE_MAX)
 			RETURN_ERROR(B_FILE_TOO_LARGE);
 
-		bool shrinking = previousSize > stat->st_size;
+		// A file that gets longer keeps its old size for everybody else, until the new part is
+		// filled with zeros.
+		const off_t previousSize = visible_size(bsdNode);
+		const bool fill = stat->st_size > previousSize && (statMask & B_STAT_SIZE_INSECURE) == 0;
+		if (fill)
+			start_filling(bsdNode, previousSize);
 
-		// If growing the file, detrunc will call deextend, which tries to zero out the new
-		// clusters. We use the v_resizing flag to disable writes during detrunc to prevent that,
-		// because using file_cache_write while the node is locked can cause a deadlock.
-		// The new clusters will be cleared after return from detrunc instead.
-		// We also disable writes in the case of shrinking the file because, unlike the detrunc
-		// call in create or open, which always truncate to zero, this call will most likely pass
-		// a size that is not a multiple of cluster size, so detrunc will want to zero out the end
-		// of the last cluster.
-		bsdNode->v_resizing = true;
-		rw_lock_write_lock(&fatVolume->pm_fatlock.haikuRW);
-		status = B_FROM_POSIX_ERROR(detrunc(fatNode, stat->st_size, 0, NOCRED));
-		rw_lock_write_unlock(&fatVolume->pm_fatlock.haikuRW);
-		bsdNode->v_resizing = false;
-		if (status != B_OK)
+		status = set_file_size(fatVolume, bsdNode, stat->st_size);
+		if (status != B_OK) {
+			if (fill)
+				stop_filling(bsdNode, previousSize);
 			RETURN_ERROR(status);
+		}
 
 		PRINT("dosfs_wstat: inode %" B_PRIu64 ", @ %p size change from %" B_PRIdOFF " to %" B_PRIu64
 			"\n", fatNode->de_inode, bsdNode, previousSize, stat->st_size);
 
+		// When the file gets shorter, its cache must do so before anybody can read again: a
+		// page that is not in memory has no blocks anymore, and must not be taken for zeros.
+		status = file_cache_set_size(bsdNode->v_cache, fatNode->de_FileSize);
 		locker.Unlock();
 			// avoid deadlock with dosfs_io
-		file_cache_set_size(bsdNode->v_cache, fatNode->de_FileSize);
-		if (shrinking == false && (statMask & B_STAT_SIZE_INSECURE) == 0) {
+		if (status == B_OK && fill)
 			status = fill_gap_with_zeros(bsdNode, previousSize, fatNode->de_FileSize);
-			if (status != B_OK)
-				RETURN_ERROR(status);
+		if (status != B_OK && fill) {
+			undo_growth(fatVolume, bsdNode, previousSize);
+			stop_filling(bsdNode, previousSize);
+			RETURN_ERROR(status);
 		}
+		stop_filling(bsdNode, fatNode->de_FileSize);
+		status = B_OK;
 		locker.Lock();
 
 		if ((bsdVolume->mnt_flag & MNT_SYNCHRONOUS) != 0)
@@ -2005,8 +2066,10 @@ dosfs_create(fs_volume* volume, fs_vnode* dir, const char* name, int openMode, i
 		status = assign_inode_and_get(bsdVolume, cluster, offset, &existingBsdNode);
 		if (status != B_OK)
 			RETURN_ERROR(status);
-		WriteLocker existingLocker(existingBsdNode->v_vnlock->haikuRW);
 		NodePutter existingPutter(existingBsdNode);
+		WriteLocker sizeLocker(existingBsdNode->v_size_lock.haikuRW, false,
+			(openMode & O_TRUNC) != 0);
+		WriteLocker existingLocker(existingBsdNode->v_vnlock->haikuRW);
 		denode* existingFatNode = reinterpret_cast<denode*>(existingBsdNode->v_data);
 
 		if ((openMode & O_EXCL) != 0)
@@ -2023,9 +2086,10 @@ dosfs_create(fs_volume* volume, fs_vnode* dir, const char* name, int openMode, i
 			if (status != B_OK)
 				RETURN_ERROR(status);
 
-			existingLocker.Unlock();
-				// avoid deadlock that can happen when reducing cache size
 			file_cache_set_size(existingBsdNode->v_cache, 0);
+				// before anybody can read again, see dosfs_wstat()
+			existingLocker.Unlock();
+			stop_filling(existingBsdNode, 0);
 
 			if ((bsdVolume->mnt_flag & MNT_SYNCHRONOUS) != 0)
 				_dosfs_fsync(existingBsdNode);
@@ -2169,6 +2233,7 @@ dosfs_open(fs_volume* volume, fs_vnode* vnode, int openMode, void** _cookie)
 		return B_BAD_VALUE;
 	}
 
+	WriteLocker sizeLocker(bsdNode->v_size_lock.haikuRW, false, (openMode & O_TRUNC) != 0);
 	ReadLocker readLocker;
 	WriteLocker writeLocker;
 	if ((openMode & O_TRUNC) != 0)
@@ -2206,8 +2271,10 @@ dosfs_open(fs_volume* volume, fs_vnode* vnode, int openMode, void** _cookie)
 		if (status != B_OK)
 			RETURN_ERROR(status);
 
-		writeLocker.Unlock();
 		status = file_cache_set_size(bsdNode->v_cache, 0);
+			// before anybody can read again, see dosfs_wstat()
+		writeLocker.Unlock();
+		stop_filling(bsdNode, 0);
 		if (status != B_OK)
 			RETURN_ERROR(status);
 
@@ -2306,14 +2373,17 @@ dosfs_read(fs_volume* volume, fs_vnode* vnode, void* cookie, off_t pos, void* bu
 		RETURN_ERROR(B_NOT_ALLOWED);
 	}
 
-	// The userlandfs implementation of file_cache_read seems to rely on the FS to decide
-	// when to stop reading - it returns B_BAD_VALUE if called again after EOF has been reached.
-#if USER
-	if (static_cast<u_long>(pos) >= reinterpret_cast<denode*>(bsdNode->v_data)->de_FileSize) {
+	// Don't return a part of what a write is just adding. (The file cache only knows how far the
+	// write got.) Besides, the userlandfs implementation of file_cache_read seems to rely on the FS
+	// to decide when to stop reading - it returns B_BAD_VALUE if called again after EOF has been
+	// reached.
+	const off_t size = visible_size(bsdNode);
+	if (pos >= size) {
 		*length = 0;
 		return B_OK;
 	}
-#endif
+	if (pos >= 0 && static_cast<off_t>(*length) > size - pos)
+		*length = static_cast<size_t>(size - pos);
 
 	RETURN_ERROR(file_cache_read(bsdNode->v_cache, pos, buffer, length));
 }
@@ -2336,23 +2406,42 @@ dosfs_write(fs_volume* volume, fs_vnode* vnode, void* cookie, off_t pos, const v
 	if ((fatCookie->fMode & O_RWMASK) == O_RDONLY)
 		RETURN_ERROR(B_NOT_ALLOWED);
 
-	WriteLocker locker(bsdNode->v_vnlock->haikuRW);
-
-	FUNCTION_START("%" B_PRIuSIZE " bytes at %" B_PRIdOFF " from buffer at %p (vnode id %" B_PRIu64
-		")\n", *length, pos, buffer, fatNode->de_inode);
-
-	size_t origSize = fatNode->de_FileSize;
-
 	switch (bsdNode->v_type) {
 		case VREG:
-			if ((fatCookie->fMode & O_APPEND) != 0)
-				pos = fatNode->de_FileSize;
 			break;
 		case VDIR:
 			return B_IS_A_DIRECTORY;
 		default:
 			RETURN_ERROR(B_BAD_VALUE);
 	}
+
+	if (*length == 0)
+		return B_OK;
+
+	// A write that makes the file longer holds v_size_lock exclusively until everything it adds
+	// has been written: another one that relies on the new size must not come before the gap
+	// is zeroed. The others share it, so the size cannot change below them.
+	const bool append = (fatCookie->fMode & O_APPEND) != 0;
+	ReadLocker sharedLocker(bsdNode->v_size_lock.haikuRW, false, false);
+	WriteLocker growLocker(bsdNode->v_size_lock.haikuRW, false, false);
+	bool grow = append
+		|| static_cast<uint64>(pos) + *length > static_cast<uint64>(visible_size(bsdNode));
+	if (!grow) {
+		sharedLocker.Lock();
+		if (static_cast<uint64>(pos) + *length > static_cast<uint64>(visible_size(bsdNode))) {
+			sharedLocker.Unlock();
+			grow = true;
+		}
+	}
+	if (grow)
+		growLocker.Lock();
+
+	const off_t origSize = visible_size(bsdNode);
+	if (append)
+		pos = origSize;
+
+	FUNCTION_START("%" B_PRIuSIZE " bytes at %" B_PRIdOFF " from buffer at %p (vnode id %" B_PRIu64
+		")\n", *length, pos, buffer, fatNode->de_inode);
 
 	// if they've exceeded their filesize limit, tell them about it
 	if (pos >= MSDOSFS_FILESIZE_MAX)
@@ -2361,60 +2450,56 @@ dosfs_write(fs_volume* volume, fs_vnode* vnode, void* cookie, off_t pos, const v
 	if ((pos + *length) >= MSDOSFS_FILESIZE_MAX)
 		*length = static_cast<size_t>(MSDOSFS_FILESIZE_MAX - pos);
 
-	// if we write beyond the end of the file, extend it
+	const off_t newEnd = pos + *length;
+	const bool filling = newEnd > origSize;
 	status_t status = B_OK;
-	if (pos + (*length) > fatNode->de_FileSize) {
-		PRINT("dosfs_write:  extending %" B_PRIu64 " to %" B_PRIdOFF " > file size %lu\n",
-			fatNode->de_inode, pos + *length, fatNode->de_FileSize);
 
-		bsdNode->v_resizing = true;
-		rw_lock_write_lock(&fatVolume->pm_fatlock.haikuRW);
-		status = B_FROM_POSIX_ERROR(deextend(fatNode, static_cast<size_t>(pos) + *length, NOCRED));
-		rw_lock_write_unlock(&fatVolume->pm_fatlock.haikuRW);
-		bsdNode->v_resizing = false;
-		// if there is not enough free space to extend as requested, we return here
-		if (status != B_OK)
-			RETURN_ERROR(status);
+	if (filling) {
+		// The file keeps its old size for everybody else, until the data is there
+		WriteLocker locker(bsdNode->v_vnlock->haikuRW);
+		start_filling(bsdNode, origSize);
 
-		PRINT("setting file size to %lu (%lu clusters)\n", fatNode->de_FileSize,
-			de_clcount(fatVolume, fatNode->de_FileSize));
-		ASSERT(fatNode->de_FileSize == static_cast<unsigned long>(pos) + *length);
+		// (It may already be long enough, if a write failed that could not be undone)
+		if (newEnd > static_cast<off_t>(fatNode->de_FileSize)) {
+			PRINT("dosfs_write:  extending %" B_PRIu64 " to %" B_PRIdOFF " > file size %lu\n",
+				fatNode->de_inode, newEnd, fatNode->de_FileSize);
+			status = set_file_size(fatVolume, bsdNode, newEnd);
+			// if there is not enough free space to extend as requested, we return here
+			if (status != B_OK) {
+				stop_filling(bsdNode, origSize);
+				RETURN_ERROR(status);
+			}
+			PRINT("setting file size to %lu (%lu clusters)\n", fatNode->de_FileSize,
+				de_clcount(fatVolume, fatNode->de_FileSize));
+		}
+		locker.Unlock();
+
+		status = file_cache_set_size(bsdNode->v_cache, fatNode->de_FileSize);
+
+		// do the zeroing that is disabled in deextend
+		if (status == B_OK && pos > origSize)
+			status = fill_gap_with_zeros(bsdNode, origSize, pos);
 	}
 
-	locker.Unlock();
-	status = file_cache_set_size(bsdNode->v_cache, fatNode->de_FileSize);
-	if (status == B_OK) {
+	if (status == B_OK)
 		status = file_cache_write(bsdNode->v_cache, pos, buffer, length);
-		if (status != B_OK) {
-			REPORT_ERROR(status);
-			status = B_OK;
-		}
-		if (*length == 0)
-			status = B_IO_ERROR;
-	}
-	if (status != B_OK) {
-		// complete write failure
-		if (origSize < fatNode->de_FileSize) {
-			// return file to its previous size
-			int truncFlag = ((bsdVolume->mnt_flag & MNT_SYNCHRONOUS) != 0) ? IO_SYNC : 0;
-			locker.Lock();
-			rw_lock_write_lock(&fatVolume->pm_fatlock.haikuRW);
-			status_t undoStatus = B_FROM_POSIX_ERROR(detrunc(fatNode, origSize, truncFlag, NOCRED));
-			if (undoStatus != 0)
-				REPORT_ERROR(undoStatus);
-			rw_lock_write_unlock(&fatVolume->pm_fatlock.haikuRW);
-			locker.Unlock();
-			file_cache_set_size(bsdNode->v_cache, origSize);
-		}
-		RETURN_ERROR(status);
-	}
+	if (status != B_OK)
+		*length = 0;
+	else if (*length == 0)
+		status = B_IO_ERROR;
 
-	// do the zeroing that is disabled in deextend
-	if (static_cast<u_long>(pos) > origSize) {
-		status = fill_gap_with_zeros(bsdNode, origSize, pos);
-		if (status != B_OK)
-			REPORT_ERROR(status);
+	if (filling) {
+		// take back what holds no data
+		const off_t filledEnd = status == B_OK ? pos + static_cast<off_t>(*length) : origSize;
+		if (filledEnd < newEnd)
+			undo_growth(fatVolume, bsdNode, filledEnd);
+		stop_filling(bsdNode, filledEnd);
 	}
+	growLocker.Unlock();
+	sharedLocker.Unlock();
+
+	if (status != B_OK)
+		RETURN_ERROR(status);
 
 	if ((bsdVolume->mnt_flag & MNT_SYNCHRONOUS) != 0) {
 		status = _dosfs_fsync(bsdNode);
@@ -2601,6 +2686,7 @@ dosfs_mkdir(fs_volume* volume, fs_vnode* parent, const char* name, int perms)
 		remove_from_vcache(bsdVolume, inode);
 		free(bsdNode->v_data);
 		rw_lock_destroy(&bsdNode->v_vnlock->haikuRW);
+		rw_lock_destroy(&bsdNode->v_size_lock.haikuRW);
 		free(bsdNode);
 		fatParent->de_fndoffset = createdOffset;
 		if (removede(fatParent, &newEntry) == 0)
@@ -3763,7 +3849,7 @@ fs_vnode_ops gFATVnodeOps = {
 	&dosfs_get_file_map,
 
 	NULL, // fs_ioctl()
-	NULL, // fs_set_flags,
+	&dosfs_set_flags,
 	NULL, // fs_select
 	NULL, // fs_deselect
 	&dosfs_fsync,

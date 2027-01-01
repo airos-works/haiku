@@ -10,7 +10,7 @@
 
 // System Includes -------------------------------------------------------------
 #include <Entry.h>
-#include <Path.h>
+#include <MessageUtils.h>
 
 // Project Includes ------------------------------------------------------------
 
@@ -56,21 +56,12 @@ struct TRefFuncPolicy
 status_t TRefFuncPolicy::AddData(BMessage& msg, const char* name, type_code type,
 								 entry_ref* data, ssize_t size, bool)
 {
-	BPath Path(data);
-	status_t err = Path.InitCheck();
-	char* buf = NULL;
-//	if (!err)
-	{
-		buf = new char[size];
-		err = Path.Flatten(buf, size);
-	}
-	
-	if (!err)
-	{
-		err = msg.AddData(name, type, buf, size, false);
-	}
-	delete[] buf;
-	return err;
+	char buffer[sizeof(dev_t) + sizeof(ino_t) + B_FILE_NAME_LENGTH];
+	size_t length = sizeof(buffer);
+	status_t status = BPrivate::entry_ref_flatten(buffer, &length, data);
+	if (status != B_OK)
+		return status;
+	return msg.AddData(name, type, buffer, length, false);
 }
 
 entry_ref TRefFuncPolicy::QuickFind(BMessage &msg, const char *name, int32 index)
@@ -89,30 +80,14 @@ status_t TRefFuncPolicy::FindData(BMessage& msg, const char* name,
 										 const void** data, ssize_t* size)
 {
 	*data = NULL;
-	char* ptr;
-	status_t err = msg.FindData(name, type, index, (const void**)&ptr, size);
-	if (!err)
-	{
-		BPath Path;
-		err = Path.Unflatten(type, ptr, *size);
-		if (!err)
-		{
-			if (Path.Path())
-			{
-				err = get_ref_for_path(Path.Path(), &sRef);
-				if (!err)
-				{
-					*(entry_ref**)data = &sRef;
-				}
-			}
-			else
-			{
-				sRef = entry_ref();
-				*(entry_ref**)data = &sRef;
-			}
-		}
-	}
-	return err;
+	const void* ptr;
+	status_t status = msg.FindData(name, type, index, &ptr, size);
+	if (status != B_OK)
+		return status;
+	status = BPrivate::entry_ref_unflatten(&sRef, (const char*)ptr, *size);
+	if (status == B_OK)
+		*data = &sRef;
+	return status;
 }
 entry_ref TRefFuncPolicy::sRef;
 //------------------------------------------------------------------------------
@@ -121,20 +96,16 @@ struct TRefInitPolicy : public ArrayTypeBase<entry_ref>
 	inline static entry_ref Zero()	{ return entry_ref(); }
 	static entry_ref Test1()
 	{
-		entry_ref ref;
-		get_ref_for_path("/boot/beos/apps/camera", &ref);
-		return ref;
+		return entry_ref(1, 42, "first");
 	}
 	static entry_ref Test2()
 	{
-		entry_ref ref;
-		get_ref_for_path("/boot/develop/headers/be/Be.h", &ref);
-		return ref;
+		return entry_ref(2, 100, "another name");
 	}
 	static size_t SizeOf(const entry_ref& data)
 	{
-		BPath Path(&data);
-		return Path.FlattenedSize();
+		return sizeof(data.device) + sizeof(data.directory)
+			+ (data.name != NULL ? strlen(data.name) + 1 : 0);
 	}
 	inline static ArrayType Array()
 	{

@@ -55,6 +55,8 @@ bigtime_t __get_system_time_offset();
 int32 __get_time_zone_generation(void);
 void __init_pwd_backend(void);
 void __reinit_pwd_backend_after_fork(void);
+void __reinit_locale_after_fork(void);
+void __reinit_time_zone_after_fork(void);
 void __libio_reinit_locks_after_fork(int thread);
 int32 __arch_get_stack_trace(addr_t* returnAddresses, int32 maxCount,
 	int32 skipFrames, addr_t stackBase, addr_t stackEnd);

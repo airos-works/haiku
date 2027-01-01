@@ -38,10 +38,12 @@
 #include <debug_heap.h>
 #include <disk_device_manager/KDiskDevice.h>
 #include <disk_device_manager/KDiskDeviceManager.h>
+#include <disk_device_manager/KFileDiskDevice.h>
 #include <disk_device_manager/KDiskDeviceUtils.h>
 #include <disk_device_manager/KDiskSystem.h>
 #include <fd.h>
 #include <file_cache.h>
+#include <file_systems/fs_ops_support.h>
 #include <fs/node_monitor.h>
 #include <KPath.h>
 #include <lock.h>
@@ -116,6 +118,11 @@
 #endif
 
 
+static const bigtime_t kUnmountBusyTimeout = 500000;
+	// how long fs_unmount() waits for a volume that no program uses
+static const bigtime_t kUnmountOpenRootTimeout = 50000;
+	// the same if only its root directory is open
+
 const static size_t kMaxPathLength = 65536;
 	// The absolute maximum path length (for getcwd() - this is not depending
 	// on PATH_MAX
@@ -181,7 +188,6 @@ struct fs_mount : DoublyLinkedListLinkImpl<fs_mount> {
 	UnusedVnodeList	vnodes_to_free;	// guarded by sToBeFreedVnodesLock
 	EntryCache		entry_cache;
 	bool			unmounting;
-	bool			owns_file_device;
 };
 
 
@@ -1283,6 +1289,14 @@ get_vnode(dev_t mountID, ino_t vnodeID, struct vnode** _vnode, bool canWait,
 	int32 tries = BUSY_VNODE_RETRIES;
 restart:
 	struct vnode* vnode = lookup_vnode(mountID, vnodeID);
+
+	if (vnode != NULL && !reenter && vnode->mount->unmounting) {
+		// fs_unmount() may be past its check that nobody uses the volume. The
+		// other vnodes are busy then, but not the root: the file system has yet
+		// to put it, and nobody else may be the last one to do so.
+		rw_lock_read_unlock(&sVnodeLock);
+		return B_BUSY;
+	}
 
 	if (vnode != NULL && !vnode->IsBusy()) {
 		// Try to increment the vnode's reference count without locking.
@@ -3349,8 +3363,7 @@ _dump_mount(struct fs_mount* mount)
 	kprintf(" covers:        %p\n", mount->root_vnode->covers);
 	kprintf(" partition:     %p\n", mount->partition);
 	kprintf(" lock:          %p\n", &mount->lock);
-	kprintf(" flags:        %s%s\n", mount->unmounting ? " unmounting" : "",
-		mount->owns_file_device ? " owns_file_device" : "");
+	kprintf(" flags:        %s\n", mount->unmounting ? " unmounting" : "");
 
 	fs_volume* volume = mount->volume;
 	while (volume != NULL) {
@@ -4222,6 +4235,27 @@ put_vnode(fs_volume* volume, ino_t vnodeID)
 }
 
 
+/*!	Keep a vnode whose data only exists in memory resident until unlink or
+	unmount. The caller holds a reference. Pinning is idempotent, including
+	when the last mapping goes away concurrently with unlink.
+*/
+extern "C" void
+vfs_pin_vnode(dev_t mountID, ino_t vnodeID)
+{
+	ReadLocker locker(sVnodeLock);
+	Vnode* vnode = lookup_vnode(mountID, vnodeID);
+	if (vnode == NULL) {
+		panic("vfs_pin_vnode(): caller has no reference to the vnode");
+		return;
+	}
+	AutoLocker<Vnode> nodeLocker(vnode);
+	if (!vnode->IsRemoved() && !vnode->IsPinned()) {
+		inc_vnode_ref_count(vnode);
+		vnode->SetPinned(true);
+	}
+}
+
+
 extern "C" status_t
 remove_vnode(fs_volume* volume, ino_t vnodeID)
 {
@@ -4239,6 +4273,12 @@ remove_vnode(fs_volume* volume, ino_t vnodeID)
 	vnode->Lock();
 
 	vnode->SetRemoved(true);
+	if (vnode->IsPinned()) {
+		// The caller still holds a reference to the node.
+		ASSERT(vnode->ref_count > 1);
+		vnode->SetPinned(false);
+		atomic_add(&vnode->ref_count, -1);
+	}
 	bool removeUnpublished = false;
 
 	if (vnode->IsUnpublished()) {
@@ -8455,7 +8495,6 @@ fs_mount(char* path, const char* device, const char* fsName, uint32 flags,
 	mount->root_vnode = NULL;
 	mount->covers_vnode = NULL;
 	mount->unmounting = false;
-	mount->owns_file_device = false;
 	mount->volume = NULL;
 
 	// build up the volume(s)
@@ -8621,8 +8660,12 @@ fs_mount(char* path, const char* device, const char* fsName, uint32 flags,
 		// keep a partition reference as long as the partition is mounted
 		partitionRegistrar.Detach();
 		mount->partition = partition;
-		mount->owns_file_device = newlyCreatedFileDevice;
 		fileDeviceDeleter.id = -1;
+		if (newlyCreatedFileDevice) {
+			// nobody else knows about the device, so nobody would remove it
+			static_cast<KFileDiskDevice*>(diskDevice)
+				->SetRemoveWhenUnmounted(true);
+		}
 	}
 
 	notify_mount(mount->id,
@@ -8647,14 +8690,70 @@ err1:
 }
 
 
+/*!	Returns how long to wait for a volume that is still referenced. That is not
+	at all if a team has a file or directory of it open, or one as its current
+	or root directory. An open root directory gets a moment, though: system
+	servers open it to look at a new volume, and close it right away.
+	As with disconnect_mount_or_vnode_fds(), this can change at any time.
+*/
+static bigtime_t
+unmount_busy_timeout(struct fs_mount* mount)
+{
+	bigtime_t timeout = kUnmountBusyTimeout;
+
+	TeamListIterator teamIterator;
+	while (Team* team = teamIterator.Next()) {
+		BReference<Team> teamReference(team, true);
+		TeamLocker teamLocker(team);
+
+		io_context* context = team->io_context;
+		if (context == NULL)
+			continue;
+		ReadLocker contextLocker(context->lock);
+
+		teamLocker.Unlock();
+
+		rw_lock_read_lock(&sIOContextRootLock);
+		const bool isRoot = context->root != NULL
+			&& context->root->mount == mount;
+		rw_lock_read_unlock(&sIOContextRootLock);
+		if (isRoot || (context->cwd != NULL && context->cwd->mount == mount))
+			return 0;
+
+		for (uint32 i = 0; i < context->table_size; i++) {
+			struct file_descriptor* descriptor = context->fds[i];
+			if (descriptor == NULL
+				|| (descriptor->open_mode & O_DISCONNECTED) != 0) {
+				continue;
+			}
+
+			struct vnode* vnode = fd_vnode(descriptor);
+			if (vnode != NULL && vnode == mount->root_vnode)
+				timeout = kUnmountOpenRootTimeout;
+			else if ((vnode != NULL && vnode->mount == mount)
+				|| (vnode == NULL && descriptor->u.mount == mount)) {
+				return 0;
+			}
+		}
+	}
+
+	return timeout;
+}
+
+
+/*!	Does the work for fs_unmount(). If this returns \c B_BUSY,
+	\a _timeout tells how long to wait for whoever uses it: more than 0 if they
+	will be done soon, as far as one can tell. \a mountID is set then; \a path
+	cannot be used again.
+*/
 static status_t
-fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
+try_to_unmount(char* path, dev_t& mountID, uint32 flags, bool kernel,
+	bigtime_t& _timeout)
 {
 	struct fs_mount* mount;
 	status_t err;
 
-	FUNCTION(("fs_unmount(path '%s', dev %" B_PRId32 ", kernel %d\n", path,
-		mountID, kernel));
+	_timeout = 0;
 
 	VnodePutter pathVnode;
 	if (path != NULL) {
@@ -8680,6 +8779,10 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 
 	mount = find_mount(path != NULL ? pathVnode->device : mountID);
 	if (mount == NULL) {
+		if (path == NULL) {
+			// someone else was faster
+			return B_BAD_VALUE;
+		}
 		panic("fs_unmount: find_mount() failed on root vnode @%p of mount\n",
 			pathVnode.Get());
 	}
@@ -8730,15 +8833,19 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 
 	while (true) {
 		bool busy = false;
+		bool mapped = false;
 
 		// cycle through the list of vnodes associated with this mount and
 		// make sure all of them are not busy or have refs on them
 		VnodeList::Iterator iterator = mount->vnodes.GetIterator();
 		while (struct vnode* vnode = iterator.Next()) {
 			if (vnode->IsBusy()) {
-				dprintf("fs_unmount(): inode %" B_PRIdINO " is busy\n", vnode->id);
+				if (!busy) {
+					dprintf("fs_unmount(): inode %" B_PRIdINO " is busy\n",
+						vnode->id);
+				}
 				busy = true;
-				break;
+				continue;
 			}
 
 			// check the vnode's ref count -- subtract additional references for
@@ -8750,21 +8857,39 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 				refCount--;
 			if (vnode == mount->root_vnode)
 				refCount--;
+			if (vnode->IsPinned())
+				refCount--;
 
 			if (refCount != 0) {
-				dprintf("fs_unmount(): inode %" B_PRIdINO " is still referenced\n", vnode->id);
+				if (!busy) {
+					dprintf("fs_unmount(): inode %" B_PRIdINO " is still "
+						"referenced\n", vnode->id);
+				}
 				// there are still vnodes in use on this mount, so we cannot
 				// unmount yet
 				busy = true;
-				break;
+
+				// A mapping needs no file descriptor. (The cache stays as long
+				// as its vnode is referenced; this is only a hint, so it does
+				// not have to be locked.)
+				if (vnode->cache != NULL && (!vnode->cache->areas.IsEmpty()
+						|| !vnode->cache->consumers.IsEmpty())) {
+					mapped = true;
+					break;
+				}
 			}
 		}
 
 		if (!busy)
 			break;
 
-		if ((flags & B_FORCE_UNMOUNT) == 0)
+		if ((flags & B_FORCE_UNMOUNT) == 0) {
+			vnodesWriteLocker.Unlock();
+			if (!mapped)
+				_timeout = unmount_busy_timeout(mount);
+			mountID = mount->id;
 			return B_BUSY;
+		}
 
 		if (disconnectedDescriptors) {
 			// The undertaker may be waiting on another volume's journal.
@@ -8804,6 +8929,13 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 
 	VnodeList::Iterator iterator = mount->vnodes.GetIterator();
 	while (struct vnode* vnode = iterator.Next()) {
+		// Only drop the pin once the unmount can no longer fail. During
+		// the busy check another user may still need the modified data.
+		if (vnode->IsPinned()) {
+			vnode->SetPinned(false);
+			atomic_add(&vnode->ref_count, -1);
+		}
+
 		// Remove all covers/covered_by links from other mounts' nodes to this
 		// vnode and adjust the node ref count accordingly. We will release the
 		// references to the external vnodes below.
@@ -8891,13 +9023,38 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 	if (partition) {
 		partition->SetVolumeID(-1);
 
-		if (mount->owns_file_device)
-			KDiskDeviceManager::Default()->DeleteFileDevice(partition->ID());
+		ddm->DeleteUnmountedFileDevice(diskDevice);
 		partition->Unregister();
 	}
 
 	delete mount;
 	return B_OK;
+}
+
+
+static status_t
+fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
+{
+	FUNCTION(("fs_unmount(path '%s', dev %" B_PRId32 ", kernel %d\n", path,
+		mountID, kernel));
+
+	// Looking up a path on the volume, or asking for its name or its free space
+	// uses its root directory for a moment. The mount_server, the launch_daemon,
+	// and others do that when they are told of a new volume. That is no reason to
+	// fail: give them a little time, but only if no program really uses it.
+	// Nothing is locked meanwhile that they could need.
+	const bigtime_t start = system_time();
+	bigtime_t delay = 1000;
+	while (true) {
+		bigtime_t timeout;
+		status_t status = try_to_unmount(path, mountID, flags, kernel, timeout);
+		if (status != B_BUSY || system_time() - start >= timeout)
+			return status;
+
+		path = NULL;
+		snooze(delay);
+		delay = min_c(delay * 2, 50000);
+	}
 }
 
 
@@ -11069,8 +11226,13 @@ _user_write_attr(int fd, const char* userAttribute, uint32 type, off_t pos,
 
 	// Try to support the BeOS typical truncation as well as the position
 	// argument
-	int attr = attr_create(fd, NULL, attribute, type,
-		O_CREAT | O_WRONLY | (pos != 0 ? 0 : O_TRUNC), false);
+	int openMode = O_CREAT | O_WRONLY;
+	if (pos == 0) {
+		openMode |= O_TRUNC;
+		if (writeBytes != 0)
+			openMode |= O_REPLACE_ATTRIBUTE;
+	}
+	int attr = attr_create(fd, NULL, attribute, type, openMode, false);
 	if (attr < 0)
 		return attr;
 

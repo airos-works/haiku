@@ -33,7 +33,8 @@ status_t _user_get_disk_device_data(partition_id deviceID, bool deviceOnly,
 				user_disk_device_data *buffer, size_t bufferSize,
 				size_t *neededSize);
 
-partition_id _user_register_file_device(const char *filename);
+partition_id _user_register_file_device(const char *filename,
+	bool untilUnmounted);
 status_t _user_unregister_file_device(partition_id deviceID,
 				const char *filename);
 	// Only a valid deviceID or filename need to be passed. The other one

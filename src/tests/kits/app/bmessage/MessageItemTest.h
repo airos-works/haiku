@@ -64,6 +64,7 @@ struct ArrayTypeBase
 template<class Type>
 struct TypePolicy
 {
+	typedef Type* TypePtr;
 	enum { FixedSize = true };
 	inline Type& Dereference(Type* p)
 	{
@@ -93,7 +94,7 @@ struct TMessageItemFuncPolicy : public TypePolicy<Type>
 		return (msg.*AddFunc)(name, val);
 	}
 	static status_t AddData(BMessage& msg, const char* name, type_code type,
-		Type* val, ssize_t size, bool fixedSize = true)
+		const void* val, ssize_t size, bool fixedSize = true)
 	{
 		return (msg.*AddDataFunc)(name, type, (const void*)val, size, fixedSize, 1);
 	}
@@ -171,6 +172,9 @@ template
 class TMessageItemTest : public TestCase, public TypePolicy<Type>
 {
 	public:
+		using TypePolicy<Type>::AddressOf;
+		using TypePolicy<Type>::Dereference;
+
 		TMessageItemTest() {;}
 		TMessageItemTest(std::string name) : TestCase(name) {;}
 
@@ -244,7 +248,7 @@ MessageItemTest2()
 	CPPUNIT_ASSERT(FuncPolicy::ShortFind(msg, "item", &out) == B_OK);
 	CPPUNIT_ASSERT(FuncPolicy::Find(msg, "item", 0, &out) == B_OK);
 	CPPUNIT_ASSERT(ComparePolicy::Compare(out, in));
-	Type* pout = NULL;
+	typename TypePolicy<Type>::TypePtr pout = NULL;
 	ssize_t size;
 	status_t err = FuncPolicy::FindData(msg, "item", TypeCode, 0, 
 										(const void**)&pout, &size);
@@ -278,7 +282,7 @@ MessageItemTest3()
 	CPPUNIT_ASSERT(FuncPolicy::Find(msg, "item", 0, &out) == B_OK);
 	CPPUNIT_ASSERT(ComparePolicy::Compare(out, in2));
 	out = InitPolicy::Zero();
-	Type* pout;
+	typename TypePolicy<Type>::TypePtr pout;
 	ssize_t size;
 	CPPUNIT_ASSERT(FuncPolicy::FindData(msg, "item", TypeCode, 0, 
 										(const void**)&pout, &size) == B_OK);
@@ -329,7 +333,7 @@ MessageItemTest5()
 	BMessage msg;
 	ArrayType in = InitPolicy::Array();
 	Type out = InitPolicy::Zero();
-	Type* pout;
+	typename TypePolicy<Type>::TypePtr pout;
 	ssize_t size;
 	
 	for (uint32 ii = 0; ii < InitPolicy::Size(in); ++ii)
@@ -382,7 +386,7 @@ MessageItemTest6()
 	CPPUNIT_ASSERT(FuncPolicy::Find(msg, "item", rIndex, &out) == B_OK);
 	CPPUNIT_ASSERT(ComparePolicy::Compare(out, in2));
 	out = InitPolicy::Zero();
-	Type* pout;
+	typename TypePolicy<Type>::TypePtr pout;
 	ssize_t size;
 	CPPUNIT_ASSERT(FuncPolicy::FindData(msg, "item", TypeCode, rIndex,
 										(const void**)&pout, &size) == B_OK);
@@ -415,7 +419,7 @@ MessageItemTest7()
 	CPPUNIT_ASSERT(FuncPolicy::ShortFind(msg, "item", &out) == B_OK);
 	CPPUNIT_ASSERT(FuncPolicy::Find(msg, "item", 0, &out) == B_OK);
 	CPPUNIT_ASSERT(ComparePolicy::Compare(out, in));
-	Type* pout = NULL;
+	typename TypePolicy<Type>::TypePtr pout = NULL;
 	ssize_t size;
 	CPPUNIT_ASSERT(FuncPolicy::FindData(msg, "item", TypeCode, 0, 
 										(const void**)&pout, &size) == B_OK);
@@ -440,7 +444,7 @@ MessageItemTest8()
 	BMessage msg;
 	ArrayType in = InitPolicy::Array();
 	Type out = InitPolicy::Zero();
-	Type* pout;
+	typename TypePolicy<Type>::TypePtr pout;
 	ssize_t size;
 	for (uint32 i = 0; i < InitPolicy::Size(in); ++i)
 	{
@@ -503,7 +507,7 @@ MessageItemTest10()
 										  AssertPolicy::Invalid()));
 	CPPUNIT_ASSERT(FuncPolicy::ShortFind(msg, NULL, &out) == B_BAD_VALUE);
 	CPPUNIT_ASSERT(FuncPolicy::Find(msg, NULL, 0, &out) == B_BAD_VALUE);
-	Type* pout = NULL;
+	typename TypePolicy<Type>::TypePtr pout = NULL;
 	ssize_t size;
 	status_t err = FuncPolicy::FindData(msg, NULL, TypeCode, 0, 
 										(const void**)&pout, &size);
@@ -571,7 +575,7 @@ MessageItemTest12()
 	
 	BMessage msg2;
 	Type out = InitPolicy::Zero();
-	Type* pout;
+	typename TypePolicy<Type>::TypePtr pout;
 	ssize_t size;
 	CPPUNIT_ASSERT(msg2.Unflatten(buf) == B_OK);
 

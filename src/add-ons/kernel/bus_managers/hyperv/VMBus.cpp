@@ -733,10 +733,7 @@ VMBus::_ProcessPendingMessage(int32_t cpu)
 				VMBusRequest* request = iterator.Next();
 				if (request->GetChannelID() == channelRescindID) {
 					fRequestList.Remove(request);
-					requestLocker.Unlock();
-
 					request->Notify(B_CANCELED, NULL, 0);
-					requestLocker.Lock();
 				}
 			}
 
@@ -788,8 +785,7 @@ VMBus::_ProcessPendingMessage(int32_t cpu)
 			if (request->GetResponseType() == message->header.type
 					&& request->GetResponseData() == respData) {
 				fRequestList.Remove(request);
-				requestLocker.Unlock();
-
+				// Cancellation must not free a detached request before Notify().
 				request->Notify(B_OK, message, hvMessage->payload_size);
 				break;
 			}

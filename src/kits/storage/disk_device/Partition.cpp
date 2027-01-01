@@ -645,7 +645,9 @@ BPartition::Unmount(uint32 unmountFlags)
 
 	// update object, if successful
 	if (status == B_OK) {
-		status = Device()->Update();
+		// (The device of a disk image can be gone with its last volume, so it
+		// is no error if this fails.)
+		Device()->Update();
 
 		// Check if we created this mount point on the fly.
 		// If so, clean it up.

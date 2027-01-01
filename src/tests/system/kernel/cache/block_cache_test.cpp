@@ -115,6 +115,8 @@ int32 gSubTest;
 const char* gTestName;
 sem_id gWriteStarted = -1;
 	// if set, writes tell so, and take some time
+off_t gFailWrite = -1;
+	// writing this block fails
 off_t gGetWhileWriting = -1;
 	// this block is taken into use while it is written
 
@@ -183,6 +185,11 @@ block_cache_write_pos(int fd, off_t offset, const void* buffer, size_t size)
 	if (index == gGetWhileWriting)
 		TEST_ASSERT(block_cache_get(gCache, index) != NULL);
 
+	if (index == gFailWrite) {
+		errno = B_IO_ERROR;
+		return -1;
+	}
+
 	gBlocks[index].written = true;
 	if (!gBlocks[index].write)
 		error(__LINE__, "Block %ld should not be written!\n", index);
@@ -218,8 +225,9 @@ block_cache_writev_pos(int fd, off_t offset, const struct iovec* vecs,
 	ssize_t total = 0;
 	for (int i = 0; i < count; i++) {
 		for (size_t done = 0; done < vecs[i].iov_len; done += gBlockSize) {
-			block_cache_write_pos(fd, offset + total,
-				(uint8*)vecs[i].iov_base + done, gBlockSize);
+			if (block_cache_write_pos(fd, offset + total,
+					(uint8*)vecs[i].iov_base + done, gBlockSize) < 0)
+				return -1;
 			total += gBlockSize;
 		}
 	}
@@ -902,6 +910,65 @@ test_discard_and_reuse()
 }
 
 
+/*!	A block that was changed in the main transaction, which is in the log then,
+	and is freed in the sub transaction, which is not: it must be at its place
+	before the main transaction counts as written.
+*/
+void
+test_discard_in_detached()
+{
+	start_test("Discard in detached sub is written");
+
+	int32 id = cache_start_transaction(gCache);
+	for (int32 i = 0; i < 2; i++)
+		gBlocks[i].present = gBlocks[i].read = true;
+
+	or_block(block_cache_get_writable(gCache, 0, id), BLOCK_CHANGED_IN_MAIN);
+	block_cache_put(gCache, 0);
+	or_block(block_cache_get_writable(gCache, 1, id), BLOCK_CHANGED_IN_MAIN);
+	block_cache_put(gCache, 1);
+
+	cache_start_sub_transaction(gCache, id);
+	or_block(block_cache_get_writable(gCache, 0, id), BLOCK_CHANGED_IN_SUB);
+	block_cache_put(gCache, 0);
+	block_cache_discard(gCache, 1, 1);
+
+	// If it cannot be written, nothing has changed, and nobody is told anything
+	int32 written = 0;
+	int32 ended = 0;
+	cache_add_transaction_listener(gCache, id, TRANSACTION_ENDED, &count_event,
+		&ended);
+	gBlocks[1].write = true;
+	gFailWrite = 1;
+	TEST_ASSERT(cache_detach_sub_transaction(gCache, id, &count_event, &written)
+		== B_IO_ERROR);
+	gFailWrite = -1;
+	snooze(20000);
+	TEST_ASSERT(ended == 0 && written == 0 && !gBlocks[1].written);
+	TEST_ASSERT(cache_blocks_in_transaction(gCache, id) == 2);
+	TEST_ASSERT(cache_blocks_in_main_transaction(gCache, id) == 2);
+	const off_t mainBlockNumbers[] = { 0, 1 };
+	const int32 mainBlocks[] = {
+		1 | BLOCK_CHANGED_IN_MAIN, 2 | BLOCK_CHANGED_IN_MAIN
+	};
+	test_logged_blocks(id, mainBlockNumbers, 2, mainBlocks, __LINE__, true);
+
+	int32 newID = cache_detach_sub_transaction(gCache, id, &count_event,
+		&written);
+	TEST_ASSERT(newID > id);
+	TEST_ASSERT(gBlocks[1].written);
+	TEST_ASSERT(!gBlocks[0].written);
+
+	gBlocks[0].write = true;
+	cache_sync_transaction(gCache, id);
+	TEST_ASSERT(gBlocks[0].written && written == 1 && ended == 1);
+
+	cache_end_transaction(gCache, newID, NULL, NULL);
+	cache_sync_transaction(gCache, newID);
+	delete_cache();
+}
+
+
 /*!	Changes blocks without a transaction, so that they have to be written before
 	they can be freed, and lets them look as if they were not used for a while.
 */
@@ -1057,6 +1124,7 @@ main(int argc, char** argv)
 	test_block_cache_discard();
 	test_detach_sub_transaction();
 	test_discard_and_reuse();
+	test_discard_in_detached();
 	test_low_resource_handler_does_not_wait();
 	test_delete_in_low_resource_handler();
 	test_get_block_while_it_is_freed();
