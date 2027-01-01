@@ -167,6 +167,8 @@ encode_qp(char *out, const char *in, off_t length, int headerMode)
 	for (; i < length; i++) {
 		if (((uint8 *)(in))[i] > 127 || in[i] == '?' || in[i] == '='
 			|| in[i] == '_'
+			|| (!headerMode && (in[i] == ' ' || in[i] == '\t')
+				&& (i + 1 == length || in[i + 1] == '\r' || in[i + 1] == '\n'))
 			// Also encode the letter F in "From " at the start of the line,
 			// which Unix systems use to mark the start of messages in their
 			// mbox files.
