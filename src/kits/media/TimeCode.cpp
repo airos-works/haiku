@@ -250,6 +250,8 @@ status_t count_timecodes()
 BTimeCode::BTimeCode()
 {
 	CALLED();
+	SetType(B_TIMECODE_DEFAULT);
+	SetData(0, 0, 0, 0);
 }
 
 
