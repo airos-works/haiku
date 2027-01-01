@@ -98,29 +98,16 @@ ExtentStream::FindBlock(off_t offset, fsblock_t& block, uint32 *_count)
 		}
 	}
 
-	// find the extend following the one that should contain the logical block
-	int32 extentIndex;
-	if (stream->extent_header.NumEntries() > 7) {
-		// binary search when enough entries
-		int32 low = 0;
-		int32 high = stream->extent_header.NumEntries() - 1;
-		while (low < high) {
-			int32 middle = (high + low + 1) / 2;
-			if (stream->extent_entries[middle].LogicalBlock() > index)
-				high = middle - 1;
-			else
-				low = middle;
-		}
-
-		extentIndex = low + 1;
-	} else {
-		extentIndex = stream->extent_header.NumEntries();
-		for (int32 i = 0; i < stream->extent_header.NumEntries(); i++) {
-			if (stream->extent_entries[i].LogicalBlock() > index) {
-				extentIndex = i;
-				break;
-			}
-		}
+	// Find the first extent starting strictly after index. The result can
+	// be zero even in a full leaf when the file begins with a hole.
+	int32 extentIndex = 0;
+	int32 end = stream->extent_header.NumEntries();
+	while (extentIndex < end) {
+		int32 middle = (extentIndex + end) / 2;
+		if (stream->extent_entries[middle].LogicalBlock() <= index)
+			extentIndex = middle + 1;
+		else
+			end = middle;
 	}
 
 	if (extentIndex == 0) {
