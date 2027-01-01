@@ -7,3 +7,7 @@ SubDir HAIKU_TOP src tests add-ons kernel drivers ioctl ;
 SimpleTest ioctl_pointer_test :
 	ioctl_pointer_test.cpp
 ;
+
+SimpleTest scsi_dma_idle_test :
+	scsi_dma_idle_test.cpp
+;

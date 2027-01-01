@@ -242,6 +242,7 @@ scsi_alloc_dma_buffer(dma_buffer *buffer, dma_params *dma_params, uint32 size)
 
 		delete_area(buffer->area);
 		buffer->area = 0;
+		buffer->size = 0;
 		return false;
 	}
 
@@ -394,7 +395,8 @@ scsi_get_dma_buffer(scsi_ccb *request)
 	// create S/G to original data (necessary for copying from-buffer on end
 	// of request, but also used during copying to-buffer in a second because
 	// of lazyness)
-	scsi_dma_buffer_compose_sg_orig(&device->dma_buffer, request);
+	if (!scsi_dma_buffer_compose_sg_orig(buffer, request))
+		goto err;
 
 	// copy data to buffer
 	if ((request->flags & SCSI_DIR_MASK) == SCSI_DIR_OUT) {
@@ -470,7 +472,7 @@ scsi_release_dma_buffer(scsi_ccb *request)
 }
 
 
-/** dameon that deletes DMA buffer if not used for some time */
+/** daemon that deletes DMA buffer if not used for some time */
 
 void
 scsi_dma_buffer_daemon(void *dev, int counter)
@@ -483,7 +485,7 @@ scsi_dma_buffer_daemon(void *dev, int counter)
 	buffer = &device->dma_buffer;
 
 	if (!buffer->inuse
-		&& buffer->last_use - system_time() > SCSI_DMA_BUFFER_CLEANUP_DELAY) {
+		&& system_time() - buffer->last_use > SCSI_DMA_BUFFER_CLEANUP_DELAY) {
 		scsi_free_dma_buffer(buffer);
 		scsi_free_dma_buffer_sg_orig(buffer);
 	}
