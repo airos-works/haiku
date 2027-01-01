@@ -104,11 +104,58 @@ struct IOSchedulerSimple::RequestOwnerHashTable
 };
 
 
+struct IOSchedulerSimple::Notifier {
+	IOSchedulerSimple*	scheduler;
+	IORequestList		requests;
+	ConditionVariable	condition;
+	thread_id			thread;
+	bool				stopping;
+
+	Notifier()
+		:
+		thread(-1),
+		stopping(false)
+	{
+	}
+
+	status_t Start(IOSchedulerSimple* owner, const char* name)
+	{
+		scheduler = owner;
+		condition.Init(this, "I/O finished request");
+		thread = spawn_kernel_thread(&_RequestNotifierThread, name,
+			B_NORMAL_PRIORITY + 2, this);
+		if (thread < B_OK)
+			return thread;
+		return resume_thread(thread);
+	}
+
+	void Stop()
+	{
+		if (thread < B_OK)
+			return;
+
+		MutexLocker locker(scheduler->fLock);
+		stopping = true;
+		condition.NotifyAll();
+		locker.Unlock();
+		wait_for_thread(thread, NULL);
+	}
+
+	void Add(IORequest* request)
+	{
+		ASSERT_LOCKED_MUTEX(&scheduler->fLock);
+		requests.Add(request);
+		condition.NotifyAll();
+	}
+};
+
+
 IOSchedulerSimple::IOSchedulerSimple(DMAResource* resource)
 	:
 	IOScheduler(resource),
 	fSchedulerThread(-1),
-	fRequestNotifierThread(-1),
+	fRequestNotifier(NULL),
+	fUserNotifier(NULL),
 	fOperationArray(NULL),
 	fRequestOwners(NULL),
 	fBlockSize(0),
@@ -120,7 +167,6 @@ IOSchedulerSimple::IOSchedulerSimple(DMAResource* resource)
 
 	fNewRequestCondition.Init(this, "I/O new request");
 	fFinishedOperationCondition.Init(this, "I/O finished operation");
-	fFinishedRequestCondition.Init(this, "I/O finished request");
 
 	if (sRequestOwnerCache == NULL) {
 		// Borrow the SchedulerRoster lock to initialize.
@@ -144,7 +190,6 @@ IOSchedulerSimple::~IOSchedulerSimple()
 
 	fNewRequestCondition.NotifyAll();
 	fFinishedOperationCondition.NotifyAll();
-	fFinishedRequestCondition.NotifyAll();
 
 	finisherLocker.Unlock();
 	locker.Unlock();
@@ -152,8 +197,14 @@ IOSchedulerSimple::~IOSchedulerSimple()
 	if (fSchedulerThread >= 0)
 		wait_for_thread(fSchedulerThread, NULL);
 
-	if (fRequestNotifierThread >= 0)
-		wait_for_thread(fRequestNotifierThread, NULL);
+	// The scheduler can queue completions until it exits. Drain both queues
+	// before freeing the scheduler or its DMA resources.
+	if (fUserNotifier != NULL)
+		fUserNotifier->Stop();
+	if (fRequestNotifier != NULL)
+		fRequestNotifier->Stop();
+	delete fUserNotifier;
+	delete fRequestNotifier;
 
 	// destroy our belongings
 	mutex_lock(&fLock);
@@ -164,7 +215,7 @@ IOSchedulerSimple::~IOSchedulerSimple()
 
 	delete[] fOperationArray;
 
-	RequestOwner* owner = fRequestOwners->Clear(true);
+	RequestOwner* owner = fRequestOwners != NULL ? fRequestOwners->Clear(true) : NULL;
 	while (owner != NULL) {
 		RequestOwner* next = owner->hash_link;
 		object_cache_free(sRequestOwnerCache, owner, 0);
@@ -233,28 +284,28 @@ IOSchedulerSimple::Init(const char* name)
 
 	// start threads
 	char buffer[B_OS_NAME_LENGTH];
-	strlcpy(buffer, name, sizeof(buffer));
-	strlcat(buffer, " scheduler ", sizeof(buffer));
-	size_t nameLength = strlen(buffer);
-	snprintf(buffer + nameLength, sizeof(buffer) - nameLength, "%" B_PRId32,
-		fID);
+	fRequestNotifier = new(std::nothrow) Notifier;
+	fUserNotifier = new(std::nothrow) Notifier;
+	if (fRequestNotifier == NULL || fUserNotifier == NULL)
+		return B_NO_MEMORY;
+
+	snprintf(buffer, sizeof(buffer), "%s notifier %" B_PRId32, name, fID);
+	error = fRequestNotifier->Start(this, buffer);
+	if (error != B_OK)
+		return error;
+
+	snprintf(buffer, sizeof(buffer), "%s user I/O %" B_PRId32, name, fID);
+	error = fUserNotifier->Start(this, buffer);
+	if (error != B_OK)
+		return error;
+
+	snprintf(buffer, sizeof(buffer), "%s scheduler %" B_PRId32, name, fID);
 	fSchedulerThread = spawn_kernel_thread(&_SchedulerThread, buffer,
-		B_NORMAL_PRIORITY + 2, (void *)this);
+		B_NORMAL_PRIORITY + 2, this);
 	if (fSchedulerThread < B_OK)
 		return fSchedulerThread;
 
-	strlcpy(buffer, name, sizeof(buffer));
-	strlcat(buffer, " notifier ", sizeof(buffer));
-	nameLength = strlen(buffer);
-	snprintf(buffer + nameLength, sizeof(buffer) - nameLength, "%" B_PRId32,
-		fID);
-	fRequestNotifierThread = spawn_kernel_thread(&_RequestNotifierThread,
-		buffer, B_NORMAL_PRIORITY + 2, (void *)this);
-	if (fRequestNotifierThread < B_OK)
-		return fRequestNotifierThread;
-
 	resume_thread(fSchedulerThread);
-	resume_thread(fRequestNotifierThread);
 
 	return B_OK;
 }
@@ -468,10 +519,20 @@ IOSchedulerSimple::_RequestDone(IORequest* request, IORequest** _toNotify)
 		}
 	}
 
-	if (_toNotify == NULL || request->HasCallbacks()) {
-		fFinishedRequests.Add(request);
-		fFinishedRequestCondition.NotifyAll();
-	} else
+	// Unlocking a user buffer can wait for an address space whose owner
+	// needs swap I/O or the page writer. Keep both the scheduler and the
+	// notifier for kernel requests free to complete that I/O. Finishing the
+	// last subrequest also finishes its parent.
+	for (IORequest* current = request; current != NULL; current = current->Parent()) {
+		if (current->Buffer()->IsUser()) {
+			fUserNotifier->Add(request);
+			return ownerActive;
+		}
+	}
+
+	if (_toNotify == NULL || request->HasCallbacks())
+		fRequestNotifier->Add(request);
+	else
 		*_toNotify = request;
 
 	return ownerActive;
@@ -1218,47 +1279,30 @@ IOSchedulerSimple::_SchedulerThread(void *_self)
 }
 
 
-status_t
-IOSchedulerSimple::_RequestNotifier()
+/*static*/ status_t
+IOSchedulerSimple::_RequestNotifierThread(void* data)
 {
+	Notifier* notifier = (Notifier*)data;
+	IOSchedulerSimple* scheduler = notifier->scheduler;
 	while (true) {
-		MutexLocker locker(fLock);
-
-		// get a request
-		IORequest* request = fFinishedRequests.RemoveHead();
-
+		MutexLocker locker(scheduler->fLock);
+		IORequest* request = notifier->requests.RemoveHead();
 		if (request == NULL) {
-			if (fTerminating)
+			if (notifier->stopping)
 				return B_OK;
 
 			ConditionVariableEntry entry;
-			fFinishedRequestCondition.Add(&entry);
-
+			notifier->condition.Add(&entry);
 			locker.Unlock();
-
 			entry.Wait();
 			continue;
 		}
 
 		locker.Unlock();
-
 		IOSchedulerRoster::Default()->Notify(IO_SCHEDULER_REQUEST_FINISHED,
-			this, request);
-
-		// notify the request
+			scheduler, request);
 		request->NotifyFinished();
 	}
-
-	// never can get here
-	return B_OK;
-}
-
-
-/*static*/ status_t
-IOSchedulerSimple::_RequestNotifierThread(void *_self)
-{
-	IOSchedulerSimple *self = (IOSchedulerSimple*)_self;
-	return self->_RequestNotifier();
 }
 
 

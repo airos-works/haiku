@@ -7,14 +7,19 @@
 	new one there, and checks that the pages on both sides keep their contents,
 	also those that were being read from or written to swap space at that time.
 
-	mmap_cut_swap_test [-m <MiB>] [-t <seconds>]
+	mmap_cut_swap_test [-m <MiB>] [-t <seconds>] [-d <raw device>]
 
 	-m	how much memory to use, by default a quarter more than there is free
 	-t	how long, 30 seconds by default
 
+	-d	also trim, shrink and discard while another thread reads this disk.
+		Use the disk with the swap file. The scheduler must complete swap I/O
+		even when it has to wait for our address space to unwire a buffer.
+
 	Does nothing without enough swap space.
 */
 
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,7 +37,7 @@ struct block {
 	uint8*	base;
 	uint32	generation;
 	size_t	cutPage;
-		// 0: none yet
+		// kBlockPages: none yet
 	bool	mapped;
 		// there is a new page
 };
@@ -56,7 +61,7 @@ fill_block(block& block, size_t index)
 		return false;
 	}
 	block.generation++;
-	block.cutPage = 0;
+	block.cutPage = kBlockPages;
 	for (size_t page = 0; page < kBlockPages; page++) {
 		uint64* words = (uint64*)(block.base + page * B_PAGE_SIZE);
 		words[0] = page_value(index, page, block.generation);
@@ -72,7 +77,7 @@ check_block(const block& block, size_t index)
 {
 	uint32 failures = 0;
 	for (size_t page = 0; page < kBlockPages; page++) {
-		const bool isCut = page == block.cutPage && page != 0;
+		const bool isCut = page == block.cutPage;
 		if (isCut && !block.mapped)
 			continue;
 
@@ -93,14 +98,45 @@ check_block(const block& block, size_t index)
 }
 
 
+static int32 sStopReader;
+static uint32 sReads;
+
+
+static int32
+read_disk(void* data)
+{
+	int fd = open((const char*)data, O_RDONLY);
+	if (fd < 0) {
+		perror("FAIL open device");
+		return 1;
+	}
+
+	static uint8 buffer[64 * 1024];
+	while (atomic_get(&sStopReader) == 0) {
+		if (read_pos(fd, 0, buffer, sizeof(buffer)) != (ssize_t)sizeof(buffer)) {
+			fprintf(stderr, "FAIL reading device\n");
+			close(fd);
+			return 1;
+		}
+		sReads++;
+	}
+	close(fd);
+	return 0;
+}
+
+
 int
 main(int argc, char** argv)
 {
 	size_t size = 0;
 	int seconds = 30;
+	char* device = NULL;
 	int option;
-	while ((option = getopt(argc, argv, "m:t:")) != -1) {
+	while ((option = getopt(argc, argv, "m:t:d:")) != -1) {
 		switch (option) {
+			case 'd':
+				device = optarg;
+				break;
 			case 'm':
 				size = (size_t)strtoul(optarg, NULL, 0) << 20;
 				break;
@@ -108,7 +144,7 @@ main(int argc, char** argv)
 				seconds = atoi(optarg);
 				break;
 			default:
-				fprintf(stderr, "usage: %s [-m <MiB>] [-t <seconds>]\n",
+				fprintf(stderr, "usage: %s [-m <MiB>] [-t <seconds>] [-d <raw device>]\n",
 					argv[0]);
 				return 2;
 		}
@@ -133,13 +169,20 @@ main(int argc, char** argv)
 
 	const size_t blockCount = size / kBlockSize;
 	block* blocks = (block*)calloc(blockCount, sizeof(block));
-	if (blocks == NULL)
+	if (blocks == NULL || blockCount == 0)
 		return 1;
 
 	// SIGALRM ends the test when it hangs
 	alarm(kStallLimit);
 	for (size_t i = 0; i < blockCount; i++) {
 		if (!fill_block(blocks[i], i))
+			return 1;
+	}
+
+	thread_id reader = -1;
+	if (device != NULL) {
+		reader = spawn_thread(read_disk, "raw disk reader", B_NORMAL_PRIORITY, device);
+		if (reader < B_OK || resume_thread(reader) != B_OK)
 			return 1;
 	}
 
@@ -153,11 +196,28 @@ main(int argc, char** argv)
 
 		const size_t index = rand_r(&seed) % blockCount;
 		block& block = blocks[index];
-		if (block.cutPage == 0) {
+		if (block.cutPage == kBlockPages) {
+			enum { CUT_MIDDLE, REPLACE, CUT_HEAD, CUT_TAIL, SHRINK, DISCARD };
+			const unsigned action = rand_r(&seed) % (device != NULL ? 6 : 2);
 			block.cutPage = 1 + rand_r(&seed) % (kBlockPages / 2);
-			block.mapped = rand_r(&seed) % 2 == 0;
+			if (action == CUT_HEAD)
+				block.cutPage = 0;
+			else if (action == CUT_TAIL || action == SHRINK)
+				block.cutPage = kBlockPages - 1;
+
+			block.mapped = action == REPLACE || action == DISCARD;
 			uint8* address = block.base + block.cutPage * B_PAGE_SIZE;
-			if (block.mapped) {
+			if (action == SHRINK) {
+				if (resize_area(area_for(block.base), kBlockSize - B_PAGE_SIZE) != B_OK) {
+					fprintf(stderr, "FAIL resize_area\n");
+					return 1;
+				}
+			} else if (action == DISCARD) {
+				if (madvise(address, B_PAGE_SIZE, MADV_DONTNEED) != 0) {
+					perror("FAIL madvise");
+					return 1;
+				}
+			} else if (action == REPLACE) {
 				if (mmap(address, B_PAGE_SIZE, PROT_READ | PROT_WRITE,
 						MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0)
 						!= address) {
@@ -183,6 +243,14 @@ main(int argc, char** argv)
 		alarm(kStallLimit);
 		failures += check_block(blocks[i], i);
 		checked++;
+	}
+
+	if (device != NULL) {
+		atomic_set(&sStopReader, 1);
+		status_t result;
+		if (wait_for_thread(reader, &result) != B_OK || result != B_OK || sReads == 0)
+			return 1;
+		printf("%" B_PRIu32 " raw device reads\n", sReads);
 	}
 
 	printf("%" B_PRIu32 " pages cut out, %" B_PRIu32 " blocks checked, %"

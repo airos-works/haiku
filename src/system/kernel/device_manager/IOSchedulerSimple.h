@@ -54,6 +54,7 @@ private:
 			struct RequestOwnerHashDefinition;
 			struct RequestOwnerHashTable;
 			struct Stall;
+			struct Notifier;
 
 			void				_Finisher();
 			bool				_RequestDone(IORequest* request,
@@ -87,7 +88,6 @@ private:
 									off_t& lastOffset);
 			status_t			_Scheduler();
 	static	status_t			_SchedulerThread(void* self);
-			status_t			_RequestNotifier();
 	static	status_t			_RequestNotifierThread(void* self);
 
 			void				_AddRequestOwner(IORequestOwner* owner);
@@ -98,12 +98,10 @@ private:
 			spinlock			fFinisherLock;
 			mutex				fLock;
 			thread_id			fSchedulerThread;
-			thread_id			fRequestNotifierThread;
-			IORequestList		fUnscheduledRequests;
-			IORequestList		fFinishedRequests;
+			Notifier*			fRequestNotifier;
+			Notifier*			fUserNotifier;
 			ConditionVariable	fNewRequestCondition;
 			ConditionVariable	fFinishedOperationCondition;
-			ConditionVariable	fFinishedRequestCondition;
 			IOOperation**		fOperationArray;
 			IOOperationList		fUnusedOperations;
 			IOOperationList		fCompletedOperations;
