@@ -17,12 +17,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
-#include <errno.h>
-#include <sys/stat.h>
 
 
 void  display   (uint64, uint8 *, size_t);
-void  do_hd     (char *);
 void  dump_file (FILE *);
 char *hexbytes  (uint8 *, size_t);
 char *printable (uint8 *, size_t);
@@ -45,74 +42,43 @@ usage ()
 int
 main(int argc, char *argv[])
 {
-	char *arg = NULL;
-	
-	if (argc == 1)
-		dump_file(stdin);
-	
-	else {
-		char *first = *++argv;
-		
-		if (strcmp(first, "--help") == 0) {
-			usage();
-			return 0;
-		}
-		
-		if (strcmp(first, "-n") == 0) {
-			if (--argc > 1) {
-				char *num = *++argv;
-				
-				if (!isdigit(*num))
-					printf("-n option needs a numeric argument\n");
-				else {
-					int b = atoi(num);
-					
-					if (b < 1)  b = 1;
-					if (b > 16) b = 16;
-					BytesBetweenSpace = b;
-					
-					if (--argc > 1)
-						arg = *++argv;
-					else
-						dump_file(stdin);
-				}
-			}
-			else
-				printf("-n option needs a numeric argument\n");
-		}
-		else
-			arg = first;
-		
-		if (arg)
-			do_hd(arg);
+	int index = 1;
+	if (argc > 1 && strcmp(argv[1], "--help") == 0) {
+		usage();
+		return 0;
 	}
-	
+	if (argc > 1 && strcmp(argv[1], "-n") == 0) {
+		char* end;
+		long group = argc > 2 ? strtol(argv[2], &end, 10) : 0;
+		if (group < 1 || group > 16 || *end != '\0') {
+			fprintf(stderr, "-n expects a number between 1 and 16\n");
+			return 1;
+		}
+		BytesBetweenSpace = group;
+		index += 2;
+	}
+	if (argc > index + 1) {
+		usage();
+		return 1;
+	}
+
+	FILE* input = stdin;
+	if (index < argc) {
+		input = fopen(argv[index], "rb");
+		if (input == NULL) {
+			perror(argv[index]);
+			return 1;
+		}
+	}
+
+	dump_file(input);
+	int failed = ferror(input);
+	if (failed)
+		perror(index < argc ? argv[index] : "stdin");
+	if (input != stdin)
+		fclose(input);
 	putchar('\n');
-	return 0;
-}
-
-
-void
-do_hd(char *fname)
-{
-	struct stat e;
-	
-	if (stat(fname, &e) == -1) {
-		fprintf(stderr, "'%s': no such file or directory\n", fname);
-		return;
-	}
-
-	if (S_ISDIR(e.st_mode))
-		fprintf(stderr, "'%s' is a directory\n", fname);
-	else {
-		FILE *fp = fopen(fname, "rb");
-		if (fp) {
-			dump_file(fp);
-			fclose(fp);
-		}
-		else
-			fprintf(stderr, "'%s': %s\n", fname, strerror(errno));
-	}
+	return failed || fflush(stdout) != 0 || ferror(stdout) ? 1 : 0;
 }
 
 
