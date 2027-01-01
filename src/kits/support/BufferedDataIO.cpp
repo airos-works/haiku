@@ -110,6 +110,13 @@ BBufferedDataIO::Read(void* buffer, size_t size)
 
 	TRACE("%p::Read(size %lu)\n", this, size);
 
+	if (size == 0)
+		return 0;
+
+	status_t status = Flush();
+	if (status != B_OK)
+		return status;
+
 	size_t bytesRead = 0;
 
 	if (fSize > 0) {
@@ -135,10 +142,6 @@ BBufferedDataIO::Read(void* buffer, size_t size)
 
 	if (size > 0) {
 		// retrieve next buffer
-
-		status_t status = Flush();
-		if (status != B_OK)
-			return status;
 
 		TRACE("%p: read %" B_PRIuSIZE " bytes from stream\n", this,
 			fBufferSize);
