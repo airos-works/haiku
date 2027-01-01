@@ -214,7 +214,13 @@ BUrl::BUrl(const BPath& path)
 	fHasHost(false),
 	fHasFragment(false)
 {
-	SetUrlString(path.Path(), true);
+	_ResetFields();
+	if (path.InitCheck() != B_OK)
+		return;
+
+	BString escaped = UrlEncode(path.Path(), true, true);
+	escaped.ReplaceAll("\\", "%5C");
+	_SetPathUnsafe(escaped);
 	SetProtocol("file");
 }
 
