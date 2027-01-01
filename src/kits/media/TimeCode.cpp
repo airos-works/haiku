@@ -7,33 +7,41 @@
 #include "MediaDebug.h"
 #include <string.h>
 
-status_t us_to_timecode(bigtime_t micros, int * hours, int * minutes, int * seconds, int * frames, const timecode_info * code)
+// Drop-frame rates in hundredths of a frame per second.
+static int
+drop_frame_rate(const timecode_info* code)
 {
-	int32 l_frames;
+	if (code == NULL || code->type == B_TIMECODE_DEFAULT
+		|| code->type == B_TIMECODE_30_DROP_2)
+		return 2997;
+	if (code->type == B_TIMECODE_30_DROP_4)
+		return 2995;
+	return 0;
+}
 
+
+status_t
+us_to_timecode(bigtime_t micros, int* hours, int* minutes, int* seconds,
+	int* frames, const timecode_info* code)
+{
 	CALLED();
 
-	if (code) {
-		// We have a valid timecode_info
-		switch (code->type) {
-			case	B_TIMECODE_DEFAULT:		// NTSC
-			case	B_TIMECODE_30_DROP_2:	// NTSC
-				l_frames = int32((((micros % 1000000) * 29.97) / 1000000) + (micros / 1000000 * 29.97));
-				break;
-			case	B_TIMECODE_30_DROP_4:	// Brazil
-				l_frames = int32((((micros % 1000000) * 29.95) / 1000000) + (micros / 1000000 * 29.95));
-				break;
-			default:
-				l_frames = (((micros % 1000000) * code->fps_div) / 1000000) + (micros / 1000000 * code->fps_div);
-				break;
-		};
+	int rate = drop_frame_rate(code);
+	int32 count;
+	if (rate != 0) {
+		// Account for timecode_to_us rounding a frame boundary by up to
+		// half a microsecond. Split the product to keep it in range.
+		bigtime_t remainder = (micros % 100000000) * rate;
+		remainder += micros < 0 ? -rate / 2 : rate / 2;
+		count = (micros / 100000000) * rate + remainder / 100000000;
 	} else {
-		// Convert us to frames
-		l_frames = int32((((micros % 1000000) * 29.97) / 1000000) + (micros / 1000000 * 29.97));
+		count = (micros / 1000000) * code->fps_div
+			+ (micros % 1000000) * code->fps_div / 1000000;
 	}
 
-	return frames_to_timecode(l_frames, hours, minutes, seconds, frames, code);
+	return frames_to_timecode(count, hours, minutes, seconds, frames, code);
 }
+
 
 status_t timecode_to_us(int hours, int minutes, int seconds, int frames, bigtime_t * micros, const timecode_info * code)
 {
@@ -41,30 +49,20 @@ status_t timecode_to_us(int hours, int minutes, int seconds, int frames, bigtime
 
 	CALLED();
 
-	if (timecode_to_frames(hours, minutes, seconds, frames, &l_frames, code) == B_OK) {
+	status_t status = timecode_to_frames(hours, minutes, seconds, frames,
+		&l_frames, code);
+	if (status != B_OK)
+		return status;
 
-		if (code) {
-			// We have a valid timecode_info
-			switch (code->type) {
-				case	B_TIMECODE_DEFAULT:		// NTSC
-				case	B_TIMECODE_30_DROP_2:	// NTSC
-					*micros = bigtime_t(l_frames * ((1000000 / 29.97) + 0.5));
-					break;
-				case	B_TIMECODE_30_DROP_4:	// Brazil
-					*micros = bigtime_t(l_frames * ((1000000 / 29.95) + 0.5));
-					break;
-				default:
-					*micros = bigtime_t(l_frames) * 1000000 / code->fps_div;
-					break;
-			};
+	int rate = drop_frame_rate(code);
+	if (rate != 0) {
+		// Round the total duration once.
+		bigtime_t duration = bigtime_t(l_frames) * 100000000;
+		*micros = (duration + (duration < 0 ? -rate / 2 : rate / 2)) / rate;
+	} else
+		*micros = bigtime_t(l_frames) * 1000000 / code->fps_div;
 
-		} else {
-			*micros = bigtime_t(l_frames * ((1000000 / 29.97) + 0.5));
-		}
-
-		return B_OK;
-	}
-	return B_ERROR;
+	return B_OK;
 }
 
 status_t frames_to_timecode(int32 l_frames, int * hours, int * minutes, int * seconds, int * frames, const timecode_info * code)
