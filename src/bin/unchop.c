@@ -25,12 +25,32 @@
 static char sBlock[64 * 1024];
 
 
-static void
+static int
 append_file(int input, int output)
 {
-	ssize_t count;
-	while ((count = read(input, sBlock, sizeof(sBlock))) > 0)
-		write(output, sBlock, count);
+	for (;;) {
+		ssize_t count = read(input, sBlock, sizeof(sBlock));
+		if (count == 0)
+			return 0;
+		if (count < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+
+		ssize_t offset = 0;
+		while (offset < count) {
+			ssize_t written = write(output, sBlock + offset, count - offset);
+			if (written < 0 && errno == EINTR)
+				continue;
+			if (written <= 0) {
+				if (written == 0)
+					errno = EIO;
+				return -1;
+			}
+			offset += written;
+		}
+	}
 }
 
 
@@ -58,7 +78,11 @@ join_parts(const char* name, int output)
 			close(input);
 			return 1;
 		}
-		append_file(input, output);
+		if (append_file(input, output) != 0) {
+			perror(part);
+			close(input);
+			return 1;
+		}
 		close(input);
 	}
 }
@@ -91,7 +115,10 @@ main(int argc, char** argv)
 	}
 
 	int result = join_parts(name, output);
-	close(output);
+	if (close(output) != 0) {
+		perror(temp);
+		result = 1;
+	}
 	if (result == 0) {
 		if (rename(temp, name) == 0)
 			return 0;
