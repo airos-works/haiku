@@ -16,6 +16,7 @@
 
 #include <util/KMessage.h>
 
+#include "routes.h"
 #include "stack_private.h"
 
 
@@ -58,6 +59,7 @@ status_t
 notify_interface_changed(net_interface* interface, uint32 oldFlags,
 	uint32 newFlags)
 {
+	routing_changed();
 	if (sNotificationModule == NULL)
 		return B_NOT_SUPPORTED;
 
@@ -78,6 +80,7 @@ notify_interface_changed(net_interface* interface, uint32 oldFlags,
 status_t
 notify_link_changed(net_device* device)
 {
+	routing_changed();
 	if (sNotificationModule == NULL)
 		return B_NOT_SUPPORTED;
 

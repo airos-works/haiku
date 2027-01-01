@@ -454,6 +454,7 @@ datalink_send_data(net_protocol* protocol, net_domain* domain,
 	if (domain == NULL)
 		domain = protocol->module->get_domain(protocol);
 
+	datagram_route_slot* slot = NULL;
 	net_route* route = NULL;
 	status_t status;
 	if (protocol != NULL && protocol->socket != NULL
@@ -461,7 +462,8 @@ datalink_send_data(net_protocol* protocol, net_domain* domain,
 		status = get_device_route(domain, protocol->socket->bound_to_device,
 			&route);
 	} else
-		status = get_buffer_route(domain, buffer, &route);
+		status = get_buffer_route(domain, protocol != NULL ? protocol->socket
+			: NULL, buffer, &route, slot);
 
 	TRACE("  route status: %s\n", strerror(status));
 
@@ -469,7 +471,7 @@ datalink_send_data(net_protocol* protocol, net_domain* domain,
 		return status;
 
 	status = module->send_routed_data(protocol, route, buffer);
-	put_route(domain, route);
+	put_buffer_route(domain, route, slot);
 	return status;
 }
 

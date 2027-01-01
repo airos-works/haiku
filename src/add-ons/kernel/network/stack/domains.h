@@ -9,6 +9,7 @@
 #define DOMAINS_H
 
 
+#include <KernelExport.h>
 #include <lock.h>
 #include <util/list.h>
 #include <util/DoublyLinkedList.h>
@@ -19,12 +20,32 @@
 struct net_device_interface;
 
 
+// A connected datagram send borrows one reference for its entire dispatch.
+// Slots are bounded per domain, independent of the number of sockets.
+struct datagram_route_slot {
+	spinlock		lock;
+	bool			in_use;
+	int32			generation;
+	sockaddr_storage destination;
+	net_route*		route;
+
+	datagram_route_slot()
+		:
+		in_use(false),
+		route(NULL)
+	{
+		B_INITIALIZE_SPINLOCK(&lock);
+	}
+};
+
+
 struct net_domain_private : net_domain,
 		DoublyLinkedListLinkImpl<net_domain_private> {
 	recursive_lock		lock;
 
 	RouteList			routes;
 	RouteInfoList		route_infos;
+	datagram_route_slot	datagram_routes[32];
 };
 
 

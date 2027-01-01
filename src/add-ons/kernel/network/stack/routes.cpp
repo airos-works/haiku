@@ -23,6 +23,7 @@
 
 #include <net/if_dl.h>
 #include <net/route.h>
+#include <netinet/in.h>
 #include <new>
 #include <stdlib.h>
 #include <string.h>
@@ -591,6 +592,7 @@ add_route(struct net_domain* _domain, const struct net_route* newRoute)
 	}
 
 	domain->routes.InsertBefore(before, route);
+	routing_changed();
 	update_route_infos(domain);
 
 	return B_OK;
@@ -619,6 +621,7 @@ remove_route(struct net_domain* _domain, const struct net_route* removeRoute)
 		return B_ENTRY_NOT_FOUND;
 
 	domain->routes.Remove(route);
+	clear_datagram_routes(domain);
 
 	put_route_internal(domain, route);
 	update_route_infos(domain);
@@ -728,16 +731,114 @@ get_device_route(struct net_domain* domain, uint32 index, net_route** _route)
 }
 
 
+// Default routes also depend on interface metrics, link state and speed.
+static int32 sRouteGeneration;
+
+
+void
+routing_changed()
+{
+	atomic_add(&sRouteGeneration, 1);
+}
+
+
+void
+clear_datagram_routes(net_domain_private* domain)
+{
+	routing_changed();
+	// Release idle references on removal. A sender still using its route
+	// observes the changed generation when it returns the reference.
+	for (size_t i = 0; i < B_COUNT_OF(domain->datagram_routes); i++) {
+		datagram_route_slot& slot = domain->datagram_routes[i];
+		InterruptsSpinLocker locker(slot.lock);
+		net_route* route = slot.route;
+		slot.route = NULL;
+		locker.Unlock();
+		if (route != NULL)
+			put_route(domain, route);
+	}
+}
+
+
+static net_route*
+borrow_datagram_route(net_domain_private* domain, net_socket* socket,
+	const sockaddr* destination, datagram_route_slot*& slot)
+{
+	if (socket == NULL || socket->type != SOCK_DGRAM
+		|| socket->protocol != IPPROTO_UDP || socket->peer.ss_len == 0
+		|| destination->sa_len == 0
+		|| destination->sa_len > sizeof(sockaddr_storage)) {
+		return NULL;
+	}
+
+	// The socket chooses the slot, never the route. Compare the actual
+	// packet destination even on reconnect or reuse of a socket address.
+	size_t index = ((addr_t)socket >> 8) % B_COUNT_OF(domain->datagram_routes);
+	datagram_route_slot& entry = domain->datagram_routes[index];
+	InterruptsSpinLocker locker(entry.lock);
+	if (entry.in_use)
+		return NULL;
+
+	slot = &entry;
+	entry.in_use = true;
+	net_route* route = entry.route;
+	entry.route = NULL;
+	const int32 generation = atomic_get(&sRouteGeneration);
+	if (route != NULL && entry.generation == generation
+		&& entry.destination.ss_len == destination->sa_len
+		&& memcmp(&entry.destination, destination, destination->sa_len) == 0) {
+		return route;
+	}
+
+	entry.generation = generation;
+	memcpy(&entry.destination, destination, destination->sa_len);
+	locker.Unlock();
+	if (route != NULL)
+		put_route(domain, route);
+	return NULL;
+}
+
+
+void
+put_buffer_route(net_domain* domain, net_route* route, datagram_route_slot* slot)
+{
+	if (slot != NULL) {
+		InterruptsSpinLocker locker(slot->lock);
+		slot->in_use = false;
+		if (slot->generation == atomic_get(&sRouteGeneration)) {
+			slot->route = route;
+			return;
+		}
+	}
+	if (route != NULL)
+		put_route(domain, route);
+}
+
+
 status_t
-get_buffer_route(net_domain* _domain, net_buffer* buffer, net_route** _route)
+get_buffer_route(net_domain* domain, net_buffer* buffer, net_route** _route)
+{
+	datagram_route_slot* slot = NULL;
+	return get_buffer_route(domain, NULL, buffer, _route, slot);
+}
+
+
+status_t
+get_buffer_route(net_domain* _domain, net_socket* socket, net_buffer* buffer,
+	net_route** _route, datagram_route_slot*& slot)
 {
 	net_domain_private* domain = (net_domain_private*)_domain;
 
 	// Source selection may lock the interface. Hold a route reference,
 	// not the domain lock: adding addresses takes the locks in reverse.
-	net_route* route = get_route(domain, buffer->destination);
+	net_route* route = borrow_datagram_route(domain, socket,
+		buffer->destination, slot);
 	if (route == NULL)
+		route = get_route(domain, buffer->destination);
+	if (route == NULL) {
+		put_buffer_route(domain, NULL, slot);
 		return ENETUNREACH;
+	}
 
 	status_t status = B_OK;
 	sockaddr* source = buffer->source;
@@ -755,7 +856,7 @@ get_buffer_route(net_domain* _domain, net_buffer* buffer, net_route** _route)
 	}
 
 	if (status != B_OK)
-		put_route(domain, route);
+		put_buffer_route(domain, route, slot);
 	else
 		*_route = route;
 

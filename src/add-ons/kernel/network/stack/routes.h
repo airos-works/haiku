@@ -51,6 +51,13 @@ status_t get_device_route(struct net_domain* domain, uint32 index,
 				struct net_route** _route);
 status_t get_buffer_route(struct net_domain* domain,
 				struct net_buffer* buffer, struct net_route** _route);
+void routing_changed();
+void clear_datagram_routes(struct net_domain_private* domain);
+status_t get_buffer_route(struct net_domain* domain, net_socket* socket,
+				struct net_buffer* buffer, struct net_route** _route,
+				struct datagram_route_slot*& slot);
+void put_buffer_route(struct net_domain* domain, struct net_route* route,
+				struct datagram_route_slot* slot);
 void put_route(struct net_domain* domain, struct net_route* route);
 
 status_t register_route_info(struct net_domain* domain,
