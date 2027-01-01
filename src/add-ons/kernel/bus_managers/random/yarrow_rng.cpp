@@ -128,21 +128,6 @@ chseed(ch_randgen *prandgen, const uint64 seed)
 }
 
 
-/**	The heart of Yarrow 2000 Chuma Random Number Generator: fast and reliable
- *	randomness collection.
- *	Thread yielding function is the most OPTIMAL source of randomness combined
- *	with a clock counter.
- *	It doesn't have to switch to another thread, the call itself is random enough.
- *	Test it yourself.
- *	This FASTEST way to collect minimal randomness on each step couldn't use the
- *	processor any LESS. Even functions based on just creation of threads and their
- *	destruction can not compare by speed.
- *	Temporary file creation is just a little extra thwart to bewilder the processor
- *	cache and pipes.
- *	If you make clock_counter() (system_time()) return all 0's, still produces a
- *	stream indistinguishable from random.
- */
-
 static void
 reseed(ch_randgen *prandgen, const uint32 initTimes)
 {
@@ -150,6 +135,7 @@ reseed(ch_randgen *prandgen, const uint32 initTimes)
 	OCTET x, y;
 
 	x.Q[0] = 0;
+	y.Q[0] = 0;
 
 	// Seed values from the CPU's random number instructions first, if it has
 	// working ones: unlike the timing below, they are real entropy.
@@ -162,18 +148,13 @@ reseed(ch_randgen *prandgen, const uint32 initTimes)
 
 	for (j = initTimes; j; j--) {
 		for (i = NK * initTimes; i; i--) {
-			// TODO: Yielding sounds all nice in principle, but this will take
-			// ages (at least initTimes * initTimes * NK * quantum, i.e. ca. 49s
-			// for initTimes == 8) in a busy system. Since perl initializes its
-			// random seed on startup by reading from /dev/urandom, perl
-			// programs are all but unusable when at least one other thread
-			// hogs the CPU.
-			thread_yield();
+			// Keep the initial timing collection at driver startup. Once
+			// readers share the generator, yielding here would make every
+			// reader wait for hundreds of scheduler rounds under load.
+			if (initTimes > 1)
+				thread_yield();
 
-			// TODO: Introduce a clock_counter() function that directly returns
-			// the value of the hardware clock counter. This will be cheaper
-			// and will yield more randomness.
-			y.Q[0] += system_time();
+			y.Q[0] += system_time_nsecs();
 			attach(&x, &y, 0x52437EFFU, 0x026A4CEBU, 0xD9E66AC9U, 0x56E5A975U);
 			attach(&y, &x, 0xC70B8B41U, 0x9126B036U, 0x36CC6FDBU, 0x31D477F7U);
 			chseed(prandgen, y.Q[0]);
@@ -326,57 +307,30 @@ yarrow_uninit()
 }
 
 
-status_t
-yarrow_rng_read(void* cookie, void *_buffer, size_t *_numBytes)
+void
+yarrow_rng_read(uint32* buffer, size_t size)
 {
-	if (!IS_USER_ADDRESS(_buffer))
-		return B_BAD_ADDRESS;
-
-	sRandomCount += *_numBytes;
-
-	/* Reseed if we have or are gonna use up > 1/16th the entropy around */
-	if (sRandomCount >= NK/8) {
+	sRandomCount += size;
+	if (sRandomCount >= NK / 8) {
 		sRandomCount = 0;
 		reseed(sRandomEnv, 1);
 		secure_random_add_entropy(chrand(sRandomEnv));
 	}
 
-	/* ToDo: Yes, i know this is not the way we should do it. What we really should do is
-	 * take the md5 or sha1 hash of the state of the pool, and return that. Someday.
-	 */
-	int32 *buffer = (int32 *)_buffer;
-	uint32 i;
-	for (i = 0; i < *_numBytes / 4; i++) {
-		int32 data = chrand32(sRandomEnv);
-		if (user_memcpy(&buffer[i], &data, sizeof(data)) < B_OK)
-			return B_BAD_ADDRESS;
-	}
-	uint8 *buffer8 = (uint8 *)_buffer;
-	for (uint32 j = 0; j < *_numBytes % 4; j++) {
-		int8 data = chrand8(sRandomEnv);
-		if (user_memcpy(&buffer8[(i * 4) + j], &data, sizeof(data)) < B_OK)
-			return B_BAD_ADDRESS;
-	}
-	return B_OK;
+	for (size_t i = 0; i < size / sizeof(uint32); i++)
+		*buffer++ = chrand32(sRandomEnv);
+
+	uint8* tail = (uint8*)buffer;
+	for (size_t i = 0; i < size % sizeof(uint32); i++)
+		*tail++ = chrand8(sRandomEnv);
 }
 
 
-status_t
-yarrow_rng_write(void* cookie, const void *_buffer, size_t *_numBytes)
+void
+yarrow_rng_write(const uint64* buffer, size_t size)
 {
-	OCTET *buffer = (OCTET*)_buffer;
-
-	if (!IS_USER_ADDRESS(buffer))
-		return B_BAD_ADDRESS;
-
-	for (size_t i = 0; i < *_numBytes / sizeof(OCTET); i++) {
-		OCTET data;
-		if (user_memcpy(&data, buffer, sizeof(data)) < B_OK)
-			return B_BAD_ADDRESS;
-		chseed(sRandomEnv, data.Q[0]);
-		buffer++;
-	}
-	return B_OK;
+	for (size_t i = 0; i < size / sizeof(uint64); i++)
+		chseed(sRandomEnv, buffer[i]);
 }
 
 

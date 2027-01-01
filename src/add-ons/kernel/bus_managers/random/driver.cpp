@@ -37,7 +37,7 @@
 
 
 static mutex sRandomLock;
-static void *sRandomCookie;
+static const size_t kTransferSize = 256;
 device_manager_info* gDeviceManager;
 
 
@@ -84,17 +84,51 @@ random_read(void *cookie, off_t position, void *_buffer, size_t *_numBytes)
 {
 	TRACE("read(%lld,, %ld)\n", position, *_numBytes);
 
-	MutexLocker locker(&sRandomLock);
-	return RANDOM_READ(sRandomCookie, _buffer, _numBytes);
+	if (*_numBytes != 0 && !is_user_address_range(_buffer, *_numBytes))
+		return B_BAD_ADDRESS;
+
+	// User memory can fault. Keep it outside the lock, and let small
+	// requests (including program startup) in between chunks of a big one.
+	uint32 data[kTransferSize / sizeof(uint32)];
+	uint8* buffer = (uint8*)_buffer;
+	for (size_t left = *_numBytes; left > 0;) {
+		size_t size = min_c(left, sizeof(data));
+		{
+			MutexLocker locker(&sRandomLock);
+			RANDOM_READ(data, size);
+		}
+		status_t status = user_memcpy(buffer, data, size);
+		memset(data, 0, sizeof(data));
+		asm volatile("" : : "r"(data) : "memory");
+		if (status != B_OK)
+			return B_BAD_ADDRESS;
+		buffer += size;
+		left -= size;
+	}
+	return B_OK;
 }
 
 
 static status_t
-random_write(void *cookie, off_t position, const void *buffer, size_t *_numBytes)
+random_write(void *cookie, off_t position, const void *_buffer, size_t *_numBytes)
 {
 	TRACE("write(%lld,, %ld)\n", position, *_numBytes);
-	MutexLocker locker(&sRandomLock);
-	return RANDOM_WRITE(sRandomCookie, buffer, _numBytes);
+	if (*_numBytes != 0 && !is_user_address_range(_buffer, *_numBytes))
+		return B_BAD_ADDRESS;
+
+	uint64 data[kTransferSize / sizeof(uint64)];
+	const uint8* buffer = (const uint8*)_buffer;
+	for (size_t left = *_numBytes; left > 0;) {
+		size_t size = min_c(left, sizeof(data));
+		if (user_memcpy(data, buffer, size) != B_OK)
+			return B_BAD_ADDRESS;
+
+		MutexLocker locker(&sRandomLock);
+		RANDOM_WRITE(data, size);
+		buffer += size;
+		left -= size;
+	}
+	return B_OK;
 }
 
 
