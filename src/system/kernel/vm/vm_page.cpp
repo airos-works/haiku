@@ -2627,7 +2627,7 @@ idle_scan_runs_for_full_queue(const page_stats& pageStats)
 	(#100), and puts it at the end of the queue if it stays active.
 */
 static void
-idle_scan_page(vm_page* page, VMCache* cache)
+idle_scan_page(vm_page* page, VMCache* cache, bool unmapTemporary)
 {
 	DEBUG_PAGE_ACCESS_START(page);
 
@@ -2638,18 +2638,15 @@ idle_scan_page(vm_page* page, VMCache* cache)
 		return;
 	}
 
-	// Get the page active/modified flags and update the page's usage count.
-	// We completely unmap inactive temporary pages. This saves us to
-	// iterate through the inactive list as well, since we'll be notified
-	// via page fault whenever such an inactive page is used again.
-	// We don't remove the mappings of non-temporary pages, since we
-	// wouldn't notice when those would become unused and could thus be
-	// moved to the cached list.
+	// With memory to spare, keep even inactive temporary pages mapped.
+	// A full scan under pressure checks for fresh accesses before reclaiming
+	// them. When memory is short, unmap them so a fault reactivates them.
 	int32 usageCount;
-	if (page->WiredCount() > 0 || page->usage_count > 0 || !cache->temporary)
-		usageCount = vm_test_and_clear_page_mapping_accessed(page);
-	else
+	if (unmapTemporary && cache->temporary && page->WiredCount() == 0
+			&& page->usage_count == 0) {
 		usageCount = vm_remove_all_page_mappings_if_unaccessed(page);
+	} else
+		usageCount = vm_test_and_clear_page_mapping_accessed(page);
 
 	if (usageCount > 0) {
 		usageCount += page->usage_count + kPageUsageAdvance;
@@ -2696,6 +2693,8 @@ idle_scan_active_pages(VMPageQueue& queue, uint32 runs)
 {
 	// We want to scan the whole queue in roughly \a runs runs.
 	uint32 maxToScan = queue.Count() / runs + 1;
+	// Only the fastest scan has less than 1/16 of memory free or cached.
+	const bool unmapTemporary = runs == kIdleRunsForFullQueue;
 
 	while (maxToScan > 0) {
 		maxToScan--;
@@ -2717,7 +2716,7 @@ idle_scan_active_pages(VMPageQueue& queue, uint32 runs)
 		// page belongs to the cache is stable while we hold its lock.
 		for (uint32 run = 1; ; run++) {
 			if (page->Cache() == cache && page->State() == PAGE_STATE_ACTIVE)
-				idle_scan_page(page, cache);
+				idle_scan_page(page, cache, unmapTemporary);
 
 			if (maxToScan == 0 || run >= kIdleScanCacheRun)
 				break;
