@@ -61,7 +61,7 @@ const char* TCStringInitPolicy::sStr3 = "Bibbity-bobbity-boo!";
 struct TCStringAssertPolicy
 {
 	inline static const char*	Zero()				{ return ""; }
-	inline static const char*	Invalid()			{ return ""; }
+	inline static const char*	Invalid()			{ return NULL; }
 	static bool					Size(size_t size, const char* data)
 		;//{ return size == msg.FlattenedSize(); }
 };
@@ -74,13 +74,10 @@ struct TCStringComparePolicy
 {
 	static bool Compare(const char* lhs, const char* rhs);
 };
-bool TCStringCtypedef const char* TypePtr;
-	omparePolicy::Compare(const char* lhs, const char* rhs)
+bool TCStringComparePolicy::Compare(const char* lhs, const char* rhs)
 {
-	if (!lhs)
-		return rhs;
-	if (!rhs)
-		return lhs;
+	if (lhs == NULL || rhs == NULL)
+		return lhs == rhs;
 	return strcmp(lhs, rhs) == 0;
 }
 //------------------------------------------------------------------------------
