@@ -23,7 +23,7 @@ namespace BPrivate {
 class SoundPlayNode : public BBufferProducer, public BMediaEventLooper {
 public:
 								SoundPlayNode(const char* name,
-									BSoundPlayer* player);
+									BSoundPlayer* player, bool streaming);
 	virtual						~SoundPlayNode();
 
 			bool				IsPlaying();
@@ -136,6 +136,7 @@ private:
 
 			status_t 			fInitStatus;
 			bool 				fOutputEnabled;
+			const bool			fStreaming;
 			media_output		fOutput;
 			BBufferGroup*		fBufferGroup;
 			bigtime_t 			fLatency;

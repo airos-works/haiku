@@ -31,6 +31,13 @@ public:
 
 class BSoundPlayer {
 public:
+	// Streaming trades another buffer interval of latency for fewer
+	// callbacks. A buffer size specified by either node takes precedence.
+	enum buffering_mode {
+		B_DEFAULT_BUFFERING,
+		B_STREAMING
+	};
+
 	enum sound_player_notification {
 		B_STARTED = 1,
 		B_STOPPED,
@@ -43,6 +50,13 @@ public:
 		...);
 
 public:
+								BSoundPlayer(buffering_mode mode,
+									const media_raw_audio_format* format = NULL,
+									const char* name = NULL,
+									BufferPlayerFunc playerFunction = NULL,
+									EventNotifierFunc
+										eventNotifierFunction = NULL,
+									void* cookie = NULL);
 								BSoundPlayer(const char* name = NULL,
 									BufferPlayerFunc playerFunction = NULL,
 									EventNotifierFunc
@@ -147,7 +161,8 @@ private:
 									const char* name, const media_input* input,
 									BufferPlayerFunc playerFunction,
 									EventNotifierFunc eventNotifierFunction,
-									void* cookie);
+									void* cookie,
+									buffering_mode mode = B_DEFAULT_BUFFERING);
 			void				_GetVolumeSlider();
 
 			void				_NotifySoundDone(play_id sound, bool gotToPlay);

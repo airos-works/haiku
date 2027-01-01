@@ -36,6 +36,19 @@ enum {
 static BSoundPlayer::play_id sCurrentPlayID = 1;
 
 
+BSoundPlayer::BSoundPlayer(buffering_mode mode, const media_raw_audio_format* raw,
+	const char* name, BufferPlayerFunc playerFunction,
+	EventNotifierFunc eventNotifierFunction, void* cookie)
+{
+	media_multi_audio_format format = media_multi_audio_format::wildcard;
+	if (raw != NULL)
+		static_cast<media_raw_audio_format&>(format) = *raw;
+
+	_Init(NULL, &format, name, NULL, playerFunction, eventNotifierFunction,
+		cookie, mode);
+}
+
+
 BSoundPlayer::BSoundPlayer(const char* name, BufferPlayerFunc playerFunction,
 	EventNotifierFunc eventNotifierFunction, void* cookie)
 {
@@ -727,7 +740,7 @@ void
 BSoundPlayer::_Init(const media_node* node,
 	const media_multi_audio_format* format, const char* name,
 	const media_input* input, BufferPlayerFunc playerFunction,
-	EventNotifierFunc eventNotifierFunction, void* cookie)
+	EventNotifierFunc eventNotifierFunction, void* cookie, buffering_mode mode)
 {
 	CALLED();
 	fPlayingSounds = NULL;
@@ -778,7 +791,7 @@ BSoundPlayer::_Init(const media_node* node,
 	media_format tryFormat;
 
 	// Create the player node and register it
-	fPlayerNode = new BPrivate::SoundPlayNode(name, this);
+	fPlayerNode = new BPrivate::SoundPlayNode(name, this, mode == B_STREAMING);
 	fInitStatus = roster->RegisterNode(fPlayerNode);
 	if (fInitStatus != B_OK) {
 		TRACE("BSoundPlayer::_Init: Couldn't RegisterNode: %s\n",

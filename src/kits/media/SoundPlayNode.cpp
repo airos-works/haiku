@@ -29,7 +29,8 @@
 namespace BPrivate {
 
 
-SoundPlayNode::SoundPlayNode(const char* name, BSoundPlayer* player)
+SoundPlayNode::SoundPlayNode(const char* name, BSoundPlayer* player,
+	bool streaming)
 	:
 	BMediaNode(name),
 	BBufferProducer(B_MEDIA_RAW_AUDIO),
@@ -37,6 +38,7 @@ SoundPlayNode::SoundPlayNode(const char* name, BSoundPlayer* player)
 	fPlayer(player),
 	fInitStatus(B_OK),
 	fOutputEnabled(true),
+	fStreaming(streaming),
 	fBufferGroup(NULL),
 	fFramesSent(0),
 	fTooEarlyCount(0)
@@ -385,6 +387,9 @@ SoundPlayNode::PrepareToConnect(const media_source& what,
 			= BMediaRoster::Roster()->AudioBufferSizeFor(
 				format->u.raw_audio.channel_count, format->u.raw_audio.format,
 				format->u.raw_audio.frame_rate);
+		// Negotiate the format first so even a wildcard gets whole frames.
+		if (fStreaming && format->u.raw_audio.buffer_size <= SIZE_MAX / 2)
+			format->u.raw_audio.buffer_size *= 2;
 	}
 
 #if DEBUG > 0
