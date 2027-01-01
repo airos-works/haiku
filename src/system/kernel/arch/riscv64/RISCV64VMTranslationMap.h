@@ -171,7 +171,10 @@ RISCV64VMTranslationMap::InvalidatePage(addr_t address)
 	if (fInvalidPagesCount < PAGE_INVALIDATE_CACHE_SIZE)
 		fInvalidPages[fInvalidPagesCount] = address;
 
-	fInvalidPagesCount++;
+	// One past the end requests a full flush. A large unmap can span
+	// more pages than fit in the counter.
+	if (fInvalidPagesCount <= PAGE_INVALIDATE_CACHE_SIZE)
+		fInvalidPagesCount++;
 }
 
 

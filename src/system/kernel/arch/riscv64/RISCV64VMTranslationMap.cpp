@@ -537,10 +537,11 @@ RISCV64VMTranslationMap::UnmapPages(VMArea* area, addr_t base, size_t size,
 			PageUnmapped(area, oldPte.ppn, oldPte.isAccessed, oldPte.isDirty,
 				updatePageQueue, &queue);
 		}
-
-		// flush explicitly, since we directly use the lock
-		Flush();
 	}
+
+	// We use the lock directly. Invalidate the whole batch before freeing
+	// any page tables or handing the removed mappings back to the VM.
+	Flush();
 
 	if (sFreeEmptyTables && fTables.TooManyEmpty())
 		FreeEmptyTables();
