@@ -54,4 +54,9 @@ UsePrivateHeaders support ;
 SimpleTest compression_test : compression_test.cpp : be [ TargetLibsupc++ ] ;
 SimpleTest support_checks : support_checks.cpp : be [ TargetLibsupc++ ] ;
 
+UsePrivateHeaders shared ;
+SimpleTest conversion_checks : conversion_checks.cpp
+	: be bnetapi mail media [ TargetLibstdc++ ] libexpression_parser.a
+		libmapm.a shared $(TARGET_NETWORK_LIBS) ;
+
 SubInclude HAIKU_TOP src tests kits support remoteobjectdef ;
