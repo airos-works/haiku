@@ -646,7 +646,7 @@ BUrl::IDNAToAscii()
 	if (U_FAILURE(err) || (info.getErrors() & ~kIgnoredIDNAErrors) != 0)
 		return B_ERROR;
 
-	fHost = result;
+	SetHost(result);
 	return B_OK;
 }
 #endif
@@ -673,7 +673,7 @@ BUrl::IDNAToUnicode()
 	if (U_FAILURE(err) || (info.getErrors() & ~kIgnoredIDNAErrors) != 0)
 		return B_ERROR;
 
-	fHost = result;
+	SetHost(result);
 	return B_OK;
 }
 #endif
