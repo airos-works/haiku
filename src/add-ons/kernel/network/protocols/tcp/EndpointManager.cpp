@@ -529,7 +529,7 @@ EndpointManager::_BindToAddress(WriteLocker& locker, TCPEndpoint* endpoint,
 		while (portUsers.HasNext()) {
 			TCPEndpoint* user = portUsers.Next();
 
-			if (!user->LocalAddress().IsEmpty(false)
+			if (!address.IsEmpty(false) && !user->LocalAddress().IsEmpty(false)
 				&& !address.EqualTo(*user->LocalAddress(), false))
 				continue;
 			if (_CanSharePort(endpoint, user))
