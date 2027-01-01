@@ -108,8 +108,6 @@ public:
 	void IDNTest()
 	{
 		// http://www.w3.org/2004/04/uri-rel-test.html
-		// TODO We need to decide wether to store them as UTF-8 or IDNA/punycode.
-
 		struct Test {
 			const char* escaped;
 			const char* decoded;
@@ -154,14 +152,20 @@ public:
 			{ NULL, NULL }
 		};
 
-		for (int i = 0; tests[i].escaped != NULL; i++)
-		{
-			BUrl url(tests[i].escaped, false);
-			BUrl idn(tests[i].decoded, false);
-			status_t success = idn.IDNAToUnicode();
+		for (int i = 0; tests[i].escaped != NULL; i++) {
+			// The fixtures spell the Unicode bytes as percent escapes.
+			BUrl expected(tests[i].escaped, false);
+			expected.SetHost(BUrl::UrlDecode(expected.Host(), true));
 
-			CPPUNIT_ASSERT_EQUAL(B_OK, success);
-			CPPUNIT_ASSERT_EQUAL(url.UrlString(), idn.UrlString());
+			// Cache both the authority and the complete URL before converting.
+			BUrl idn(tests[i].decoded, false);
+			BString ascii = idn.UrlString();
+			CPPUNIT_ASSERT_EQUAL(B_OK, idn.IDNAToUnicode());
+			CPPUNIT_ASSERT_EQUAL(expected.Host(), idn.Host());
+			CPPUNIT_ASSERT_EQUAL(expected.UrlString(), idn.UrlString());
+
+			CPPUNIT_ASSERT_EQUAL(B_OK, idn.IDNAToAscii());
+			CPPUNIT_ASSERT_EQUAL(ascii, idn.UrlString());
 		}
 	}
 
