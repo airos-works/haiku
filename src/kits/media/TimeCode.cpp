@@ -180,6 +180,7 @@ status_t get_timecode_description(timecode_type type, timecode_info * out_timeco
 
 	out_timecode->type = type;
 	strncpy(out_timecode->format,"%.2ih:%.2im:%.2is.%.2i",31);
+	out_timecode->drop_frames = 0;
 	out_timecode->every_nth = 0;
 	out_timecode->except_nth = 0;
 
