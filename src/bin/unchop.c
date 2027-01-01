@@ -57,6 +57,13 @@ main(int argc, char *argv[])
 	}
 	else {
 		char *origfile = argv[1];
+		char first[B_PATH_NAME_LENGTH];
+		if (snprintf(first, sizeof(first), "%s00", origfile) >= (int)sizeof(first)
+			|| !valid_file(first)) {
+			fprintf(stderr, "No chunk files present for '%s'\n", origfile);
+			return 1;
+		}
+
 		char *tmpfile  = origfile;
 		bool  needs_replace = false;
 	
