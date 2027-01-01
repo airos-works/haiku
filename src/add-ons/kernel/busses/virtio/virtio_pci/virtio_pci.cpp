@@ -796,8 +796,6 @@ init_bus(device_node* node, void** bus_cookie)
 		bus->notifyOffsets = new addr_t[bus->queue_count];
 
 	} else {
-		// legacy interrupt
-		bus->base_addr = pciInfo->u.h0.base_registers[0];
 		bus->legacyMmio
 			= (pciInfo->u.h0.base_register_flags[0] & PCI_address_space) == 0;
 		uint16 decode = PCI_command_io;
@@ -824,6 +822,10 @@ init_bus(device_node* node, void** bus_cookie)
 				return error;
 			}
 			decode = PCI_command_memory;
+		} else {
+			// PCI I/O accessors take port numbers. On ARM64, translating
+			// the BAR as memory can turn every port base into zero.
+			bus->base_addr = pciInfo->u.h0.base_registers_pci[0];
 		}
 
 		// enable bus master and register decoding
