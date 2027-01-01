@@ -126,7 +126,7 @@ std_ops(int32 op, ...)
 static struct debugger_module_info sModuleInfo = {
 	{
 		"debugger/run_on_exit/v1",
-		B_KEEP_LOADED,
+		B_KEEP_LOADED | B_DEBUGGER_EXIT_AFTER_RESUME,
 		&std_ops
 	},
 
