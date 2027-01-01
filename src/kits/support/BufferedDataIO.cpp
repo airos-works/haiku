@@ -176,6 +176,9 @@ BBufferedDataIO::Write(const void* buffer, size_t size)
 	if (buffer == NULL)
 		return B_BAD_VALUE;
 
+	if (size == 0)
+		return 0;
+
 	TRACE("%p::Write(size %lu)\n", this, size);
 
 	if (size > fBufferSize || fBuffer == NULL) {
