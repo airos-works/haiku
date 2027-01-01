@@ -170,7 +170,7 @@ encode_qp(char *out, const char *in, off_t length, int headerMode)
 			out[g++] = '=';
 			out[g++] = kHexAlphabet[(in[i] >> 4) & 0x0f];
 			out[g++] = kHexAlphabet[in[i] & 0x0f];
-		} else if (headerMode && (in[i] == ' ' || in[i] == '\t')) {
+		} else if (headerMode && in[i] == ' ') {
 			out[g++] = '_';
 		} else if (headerMode && in[i] >= 0 && in[i] < 32) {
 			// Control codes in headers need to be sanitized, otherwise certain
