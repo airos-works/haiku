@@ -8,6 +8,8 @@ SimpleTest bfs_concurrent_grow_test :
 	bfs_concurrent_grow_test.c
 ;
 
+SimpleTest bfs_zero_vectors_test : bfs_zero_vectors_test.cpp ;
+
 SimpleTest bfs_grow_zero_test :
 	bfs_grow_zero_test.c
 ;

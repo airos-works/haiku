@@ -157,7 +157,7 @@ static struct cache_module_info* sCacheModule;
 
 static const uint32 kZeroVecCount = 32;
 static const size_t kZeroVecSize = kZeroVecCount * B_PAGE_SIZE;
-static phys_addr_t sZeroPage;
+static phys_addr_t sZeroPage = (phys_addr_t)-1;
 static generic_io_vec sZeroVecs[kZeroVecCount];
 
 
@@ -817,6 +817,33 @@ update_cached_pages(file_cache_ref* ref, off_t offset, addr_t buffer,
 
 	ref->VnodeCache()->DataAdded(end);
 	return B_OK;
+}
+
+
+/*! Only the wired zero page used below qualifies. Checking the final
+	physical vectors also works after a filesystem splits a request and
+	cannot mistake transformed data for zeros.
+*/
+extern "C" bool
+file_cache_is_zero_write(const io_request* request)
+{
+	IOBuffer* buffer = request->Buffer();
+	if (!request->IsWrite() || !buffer->IsPhysical()
+		|| sZeroPage == (phys_addr_t)-1 || request->Length() == 0) {
+		return false;
+	}
+
+	generic_size_t remaining = request->Length();
+	for (size_t i = 0; i < buffer->VecCount(); i++) {
+		const generic_io_vec& vec = buffer->VecAt(i);
+		if (vec.base < sZeroPage || vec.base - sZeroPage >= B_PAGE_SIZE
+			|| vec.length > B_PAGE_SIZE - (vec.base - sZeroPage)
+			|| vec.length > remaining) {
+			return false;
+		}
+		remaining -= vec.length;
+	}
+	return remaining == 0;
 }
 
 
