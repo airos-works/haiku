@@ -7,6 +7,7 @@
 #include "StringForSize.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -79,35 +80,35 @@ string_for_size(double size, char* string, size_t stringSize)
 int64
 parse_size(const char* sizeString)
 {
-	int64 parsedSize = -1;
 	char* end;
-	parsedSize = strtoll(sizeString, &end, 0);
-	if (end != sizeString && parsedSize > 0) {
-		int64 rawSize = parsedSize;
-		switch (tolower(*end)) {
-			case 't':
-				parsedSize *= 1024;
-			case 'g':
-				parsedSize *= 1024;
-			case 'm':
-				parsedSize *= 1024;
-			case 'k':
-				parsedSize *= 1024;
-				end++;
-				break;
-			case '\0':
-				break;
-			default:
-				parsedSize = -1;
-				break;
-		}
+	errno = 0;
+	int64 size = strtoll(sizeString, &end, 0);
+	if (errno == ERANGE || end == sizeString || size < 0)
+		return -1;
 
-		// Check for overflow
-		if (parsedSize > 0 && rawSize > parsedSize)
-			parsedSize = -1;
+	int shift;
+	switch (tolower((unsigned char)*end)) {
+		case 't':
+			shift = 40;
+			break;
+		case 'g':
+			shift = 30;
+			break;
+		case 'm':
+			shift = 20;
+			break;
+		case 'k':
+			shift = 10;
+			break;
+		case '\0':
+			return size;
+		default:
+			return -1;
 	}
 
-	return parsedSize;
+	if (size > (INT64_MAX >> shift))
+		return -1;
+	return size << shift;
 }
 
 
