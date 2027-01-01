@@ -74,7 +74,7 @@ main(int argc, char *argv[])
 					if (--argc > 1)
 						arg = *++argv;
 					else
-						printf("no file specified\n");
+						dump_file(stdin);
 				}
 			}
 			else
