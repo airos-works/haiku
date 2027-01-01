@@ -431,7 +431,11 @@ WebPTranslator::_TranslateFromWebP(BPositionIO* stream, BMessage* ioExtension,
 	const int32 longerSide = max_c(width, height);
 	const int32 orientation = webp_orientation((const uint8*)streamData,
 		streamSize);
-	if (sizeHint > 0 && longerSide > sizeHint) {
+	// Let libwebp parallelize the loop filter on full-size pictures.
+	// Thumbnail requests already run concurrently in Tracker.
+	if (sizeHint <= 0)
+		config.options.use_threads = 1;
+	else if (longerSide > sizeHint) {
 		BPrivate::set_translator_full_size(ioExtension,
 			orientation > 4 ? height : width, orientation > 4 ? width : height);
 		width = max_c(1, (int32)((int64)width * sizeHint / longerSide));
