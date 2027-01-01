@@ -653,6 +653,16 @@ get_area_page_protection(VMArea* area, addr_t pageAddress)
 }
 
 
+// A read fault in anonymous memory may need a zero-filled page. Count
+// that page even with a temporary copy-on-write layer above the original
+// cache. Otherwise merging the caches silently changes what was counted.
+static inline bool
+commit_read_faults(const VMArea* area)
+{
+	return area->cache_type == CACHE_TYPE_RAM || area->cache->source == NULL;
+}
+
+
 /*! Computes how many pages an area's cache ought to have committed,
 	based on the area's page_protections and any pages already present.
 */
@@ -660,7 +670,7 @@ static inline size_t
 compute_area_page_commitment(VMArea* area)
 {
 	uint32 commitProtection = B_WRITE_AREA | B_KERNEL_WRITE_AREA;
-	if (area->cache->source == NULL)
+	if (commit_read_faults(area))
 		commitProtection |= B_READ_AREA | B_KERNEL_READ_AREA;
 
 	if (area->page_protections == NULL) {
@@ -1183,19 +1193,6 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
 
 		error = cache->Resize(cache->virtual_base + firstNewSize, resizePriority);
 		ASSERT_ALWAYS(error == B_OK);
-
-		if (resizePriority == -1) {
-			// Adjust commitments.
-			const off_t areaCommit = compute_area_page_commitment(area) * B_PAGE_SIZE;
-			if (areaCommit < area->cache->Commitment()) {
-				secondArea->cache->TakeCommitmentFrom(area->cache,
-					area->cache->Commitment() - areaCommit);
-			}
-			area->cache->Commit(areaCommit, priority);
-
-			const off_t secondCommit = compute_area_page_commitment(secondArea) * B_PAGE_SIZE;
-			secondArea->cache->Commit(secondCommit, priority);
-		}
 	} else {
 		// Reuse the existing cache.
 		error = vm_map_cache(addressSpace, cache, secondCacheOffset,
@@ -1212,6 +1209,8 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
 		// We need a cache reference for the new area.
 		cache->AcquireRefLocked();
 	}
+
+	secondArea->cache_type = area->cache_type;
 
 	// Hand the second area its mappings and wired ranges (the cut range has
 	// none). They are unwired by address, which leads there now. A driver may
@@ -1259,6 +1258,19 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
 
 		// We don't need this anymore.
 		free_etc(areaOldProtections, allocationFlags);
+	}
+
+	if (splitCache && resizePriority == -1) {
+		// Both areas now have their own page protections.
+		const off_t areaCommit = compute_area_page_commitment(area) * B_PAGE_SIZE;
+		if (areaCommit < area->cache->Commitment()) {
+			secondArea->cache->TakeCommitmentFrom(area->cache,
+				area->cache->Commitment() - areaCommit);
+		}
+		area->cache->Commit(areaCommit, priority);
+
+		const off_t secondCommit = compute_area_page_commitment(secondArea) * B_PAGE_SIZE;
+		secondArea->cache->Commit(secondCommit, priority);
 	}
 
 	if (onlyCacheUser && !splitCache) {
@@ -1376,7 +1388,7 @@ discard_area_range(VMArea* area, addr_t address, addr_t size, bool kernel)
 		const off_t endAddress = address + size;
 		// like compute_area_page_commitment()
 		const uint32 commitProtection
-			= B_WRITE_AREA | (cache->source == NULL ? B_READ_AREA : 0);
+			= B_WRITE_AREA | (commit_read_faults(area) ? B_READ_AREA : 0);
 		for (off_t pageAddress = address; pageAddress < endAddress; pageAddress += B_PAGE_SIZE) {
 			if (cache->LookupPage(pageAddress - areaCacheBase) == NULL)
 				continue;
@@ -3438,15 +3450,22 @@ vm_copy_area(team_id team, const char* name, void** _address,
 	// fork() also creates aliases of shared RAM. Faults in the child must use
 	// the source area's cache attributes before either team accesses the pages.
 	target->SetMemoryType(source->MemoryType());
+	target->cache_type = source->cache_type;
 
-	if (targetPageProtections != NULL) {
-		target->page_protections = targetPageProtections;
-
-		if (!sharedArea) {
-			// Shrink the commitment (this should never fail).
-			AreaCacheLocker locker(target);
-			const size_t newPageCommitment = compute_area_page_commitment(target);
-			target->cache->Commit(newPageCommitment * B_PAGE_SIZE, VM_PRIORITY_USER);
+	target->page_protections = targetPageProtections;
+	if (!sharedArea && (targetPageProtections != NULL
+			|| (!writableCopy && target->cache_type == CACHE_TYPE_RAM))) {
+		// A read-only anonymous copy also needs a reservation, whereas
+		// a read-only private file mapping can always read from the file.
+		{
+			AreaCacheLocker targetLocker(target);
+			const size_t pages = compute_area_page_commitment(target);
+			status = target->cache->Commit(pages * B_PAGE_SIZE, VM_PRIORITY_USER);
+		}
+		if (status != B_OK) {
+			cacheLocker.Unlock();
+			delete_area(targetAddressSpace, target, false);
+			return status;
 		}
 	}
 
@@ -3591,7 +3610,7 @@ vm_set_area_protection(area_id areaID, uint32 newProtection,
 	if (isWritable && !becomesWritable) {
 		// writable -> !writable
 
-		if (cache->source != NULL && cache->temporary) {
+		if (!commit_read_faults(area) && cache->temporary) {
 			if (cache->CountWritableAreas(area) == 0) {
 				// Since this cache now lives from the pages in its source cache,
 				// we can change the cache's commitment to take only those pages
@@ -7522,7 +7541,7 @@ _user_set_memory_protection(void* _address, size_t size, uint32 protection)
 		// Adjust the committed size, if necessary.
 		if (is_area_only_cache_user(area) && !topCache->CanOvercommit()) {
 			uint8 commitProtection = B_WRITE_AREA;
-			if (topCache->source == NULL)
+			if (commit_read_faults(area))
 				commitProtection |= B_READ_AREA;
 			const bool newNeedsCommitment = (protection & commitProtection) != 0;
 
