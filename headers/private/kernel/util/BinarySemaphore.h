@@ -29,7 +29,8 @@ struct BinarySemaphore {
 		mutex_unlock(&fLock);
 	}
 
-	bool Wait(bigtime_t timeout, bool clearActivated)
+	bool Wait(bigtime_t timeout, bool clearActivated,
+		uint32 flags = B_RELATIVE_TIMEOUT)
 	{
 		MutexLocker locker(fLock);
 		if (clearActivated)
@@ -42,7 +43,7 @@ struct BinarySemaphore {
 
 		locker.Unlock();
 
-		return entry.Wait(B_RELATIVE_TIMEOUT, timeout) == B_OK;
+		return entry.Wait(flags, timeout) == B_OK;
 	}
 
 	void WakeUp()

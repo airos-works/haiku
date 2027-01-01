@@ -32,6 +32,7 @@
 #include <thread.h>
 #include <tracing.h>
 #include <util/AutoLock.h>
+#include <util/MaintenanceTimeout.h>
 #include <vm/vm.h>
 #include <vm/vm_priv.h>
 #include <vm/vm_page.h>
@@ -3030,7 +3031,9 @@ page_daemon(void* /*unused*/)
 			despairLevel = 0;
 			idleWait = kBusyScanMinInterval;
 			page_daemon_idle_scan(pageStats);
-			sPageDaemonCondition.Wait(kIdleScanWaitInterval, false);
+			sPageDaemonCondition.Wait(
+				maintenance_deadline(system_time(), kIdleScanWaitInterval),
+				false, B_ABSOLUTE_TIMEOUT);
 			continue;
 		}
 

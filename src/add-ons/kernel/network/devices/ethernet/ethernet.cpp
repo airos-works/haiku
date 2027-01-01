@@ -17,6 +17,7 @@
 #include <lock.h>
 #include <util/AutoLock.h>
 #include <util/DoublyLinkedList.h>
+#include <util/MaintenanceTimeout.h>
 
 #include <KernelExport.h>
 
@@ -101,7 +102,8 @@ ethernet_link_checker(void *)
 {
 	while (true) {
 		status_t status = acquire_sem_etc(sLinkChangeSemaphore, 1,
-			B_RELATIVE_TIMEOUT, kLinkCheckInterval);
+			B_ABSOLUTE_TIMEOUT,
+			maintenance_deadline(system_time(), kLinkCheckInterval));
 		if (status == B_BAD_SEM_ID)
 			break;
 

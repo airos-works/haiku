@@ -15,6 +15,7 @@
 #include <lock.h>
 #include <util/AutoLock.h>
 #include <util/DoublyLinkedList.h>
+#include <util/MaintenanceTimeout.h>
 
 
 struct daemon : DoublyLinkedListLinkImpl<struct daemon> {
@@ -231,7 +232,8 @@ KernelDaemon::_DaemonThread()
 
 		locker.Unlock();
 
-		acquire_sem_etc(fDaemonAddedSem, 1, B_RELATIVE_TIMEOUT, timeout);
+		acquire_sem_etc(fDaemonAddedSem, 1, B_ABSOLUTE_TIMEOUT,
+			maintenance_deadline(system_time(), timeout));
 	}
 
 	return B_OK;

@@ -57,6 +57,7 @@
 #include <util/AutoLock.h>
 #include <util/ThreadAutoLock.h>
 #include <util/DoublyLinkedList.h>
+#include <util/MaintenanceTimeout.h>
 #include <vfs.h>
 #include <vm/vm.h>
 #include <vm/VMCache.h>
@@ -1607,7 +1608,8 @@ static status_t
 vnode_undertaker(void*)
 {
 	static const bigtime_t kIdleCheckInterval = 10000000;
-	bigtime_t nextIdleCheck = system_time() + kIdleCheckInterval;
+	bigtime_t nextIdleCheck = maintenance_deadline(system_time(),
+		kIdleCheckInterval);
 
 	while (true) {
 		{
@@ -1618,7 +1620,7 @@ vnode_undertaker(void*)
 			bool empty = sMountsWithVnodesToFree.IsEmpty();
 			locker.Unlock();
 			if (empty && atomic_get(&sFreeUnusedVnodes) == 0 && timeout > 0)
-				entry.Wait(B_RELATIVE_TIMEOUT, timeout);
+				entry.Wait(B_ABSOLUTE_TIMEOUT, nextIdleCheck);
 		}
 
 		while (Vnode* node = take_vnode_to_free())
@@ -1629,7 +1631,8 @@ vnode_undertaker(void*)
 
 		if (system_time() >= nextIdleCheck) {
 			free_idle_unused_vnodes();
-			nextIdleCheck = system_time() + kIdleCheckInterval;
+			nextIdleCheck = maintenance_deadline(system_time(),
+				kIdleCheckInterval);
 		}
 	}
 }
