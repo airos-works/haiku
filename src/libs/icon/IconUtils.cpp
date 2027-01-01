@@ -732,7 +732,8 @@ BIconUtils::GetIcon(BNode* node, const char* vectorIconAttrName,
 			result = GetCMAP8Icon(node, smallIconAttrName, largeIconAttrName,
 				which, icon);
 			if (result != B_OK) {
-				// try to fallback to vector icon
+				// A vector icon can still render at a nonstandard bitmap size.
+				status_t bitmapResult = result;
 				BBitmap temp(icon->Bounds(), B_BITMAP_NO_SERVER_LINK,
 					B_RGBA32);
 				result = temp.InitCheck();
@@ -740,6 +741,8 @@ BIconUtils::GetIcon(BNode* node, const char* vectorIconAttrName,
 					break;
 
 				result = GetVectorIcon(node, vectorIconAttrName, &temp);
+				if (result == B_ENTRY_NOT_FOUND && bitmapResult == B_BAD_VALUE)
+					return bitmapResult;
 				if (result != B_OK)
 					break;
 
