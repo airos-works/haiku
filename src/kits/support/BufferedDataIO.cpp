@@ -196,6 +196,7 @@ BBufferedDataIO::Write(const void* buffer, size_t size)
 		memcpy(fBuffer + (fPosition + fSize), buffer, toCopy);
 		fSize += toCopy;
 		bytesWritten += toCopy;
+		buffer = (const uint8*)buffer + toCopy;
 		size -= toCopy;
 		fDirty = true;
 
