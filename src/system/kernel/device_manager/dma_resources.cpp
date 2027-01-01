@@ -174,6 +174,16 @@ status_t
 DMAResource::Init(const dma_restrictions& restrictions,
 	generic_size_t blockSize, uint32 bufferCount, uint32 bounceBufferCount)
 {
+	return Init(restrictions, blockSize, bufferCount, bounceBufferCount,
+		bounceBufferCount == 1 ? kMaxSingleBounceBufferSize : kMaxBounceBufferSize);
+}
+
+
+status_t
+DMAResource::Init(const dma_restrictions& restrictions,
+	generic_size_t blockSize, uint32 bufferCount, uint32 bounceBufferCount,
+	phys_size_t maxBounceBufferSize)
+{
 	ASSERT(restrictions.alignment <= blockSize);
 	ASSERT(fBlockSize == 0);
 
@@ -197,15 +207,11 @@ DMAResource::Init(const dma_restrictions& restrictions,
 	if (_NeedsBoundsBuffers()) {
 		fBounceBufferSize = fRestrictions.max_segment_size
 			* min_c(fRestrictions.max_segment_count, 4);
-		phys_size_t maxBounceBufferSize = kMaxBounceBufferSize;
-		if (fBounceBufferCount == 1) {
-			// USB disks need all their transfers bounced on a machine with
-			// memory above 4 GiB: 16 KiB at a time held a USB 3 disk to a
-			// tenth of its speed.
-			maxBounceBufferSize = max_c(maxBounceBufferSize,
-				min_c(ROUNDUP(fRestrictions.max_transfer_size, B_PAGE_SIZE),
-					kMaxSingleBounceBufferSize));
-		}
+		// USB disks with a single buffer and NVMe disks may opt for
+		// larger transfers. Never reserve more than a transfer can use.
+		maxBounceBufferSize = max_c(kMaxBounceBufferSize,
+			min_c(ROUNDUP(fRestrictions.max_transfer_size, B_PAGE_SIZE),
+				maxBounceBufferSize));
 		if (fBounceBufferSize > maxBounceBufferSize)
 			fBounceBufferSize = maxBounceBufferSize;
 		TRACE("DMAResource::Init(): chose bounce buffer size %lu\n",
@@ -239,6 +245,12 @@ DMAResource::Init(const dma_restrictions& restrictions,
 	for (size_t i = 0; i < fBounceBufferCount; i++) {
 		DMABounceBuffer* buffer;
 		status_t error = CreateBounceBuffer(&buffer);
+		// Memory may be fragmented. Limit all buffers, including any
+		// already allocated, to the smaller usable size in that case.
+		if (error != B_OK && fBounceBufferSize > kMaxBounceBufferSize) {
+			fBounceBufferSize = kMaxBounceBufferSize;
+			error = CreateBounceBuffer(&buffer);
+		}
 		if (error != B_OK)
 			return error;
 

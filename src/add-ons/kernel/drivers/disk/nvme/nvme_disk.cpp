@@ -609,7 +609,9 @@ nvme_disk_init_device(void* _info, void** _cookie)
 #endif
 	info->max_io_blocks = cstat->max_xfer_size / nsstat.sector_size;
 
-	err = info->dma_resource.Init(restrictions, B_PAGE_SIZE, buffers, buffers);
+	// Up to 64 KiB per buffer, at most 2 MiB for 16 queue pairs.
+	err = info->dma_resource.Init(restrictions, B_PAGE_SIZE, buffers, buffers,
+		64 * 1024);
 	if (err != 0) {
 		TRACE_ERROR("failed to initialize DMA resource!\n");
 		nvme_ctrlr_close(info->ctrlr);
@@ -1466,12 +1468,22 @@ nvme_disk_bounced_io(nvme_disk_handle* handle, io_request* request,
 			request->Length(), reason);
 	}
 
+	// DMAResource rounds to its block size (a page even on a 512-byte
+	// namespace). Only a partial block needs a read-modify-write. Whole
+	// blocks can share the lock with each other and with direct writes.
+	ReadLocker readLocker;
 	WriteLocker writeLocker;
-	if (request->IsWrite())
-		writeLocker.SetTo(handle->info->rounded_write_lock, false);
+	if (request->IsWrite()) {
+		const size_t unit = handle->info->dma_resource.BlockSize();
+		if (request->Offset() % unit != 0 || request->Length() % unit != 0)
+			writeLocker.SetTo(handle->info->rounded_write_lock, false);
+		else
+			readLocker.SetTo(handle->info->rounded_write_lock, false);
+	}
 
 	status_t status = acquire_sem(handle->info->dma_buffers_sem);
 	if (status != B_OK) {
+		readLocker.Unlock();
 		writeLocker.Unlock();
 		request->SetStatusAndNotify(status);
 		return status;
@@ -1532,6 +1544,7 @@ nvme_disk_bounced_io(nvme_disk_handle* handle, io_request* request,
 	// Notifying unlocks the caller's memory, which needs the lock of its
 	// address space. Whoever holds that one may be waiting for memory, and
 	// so for a page to be written to this disk, which needs our lock.
+	readLocker.Unlock();
 	writeLocker.Unlock();
 
 	// Notify() also takes care of UnlockMemory().

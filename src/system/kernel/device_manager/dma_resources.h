@@ -93,6 +93,11 @@ public:
 									generic_size_t blockSize,
 									uint32 bufferCount,
 									uint32 bounceBufferCount);
+			status_t			Init(const dma_restrictions& restrictions,
+									generic_size_t blockSize,
+									uint32 bufferCount,
+									uint32 bounceBufferCount,
+									phys_size_t maxBounceBufferSize);
 			status_t			Init(device_node* node,
 									generic_size_t blockSize,
 									uint32 bufferCount,
