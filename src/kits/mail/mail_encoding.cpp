@@ -121,6 +121,12 @@ decode_qp(char *out, const char *in, off_t length, int underscoreIsSpace)
 	const char *datain = in, *dataend = in + length;
 
 	while (datain < dataend) {
+		if (*datain == '=' && dataend - datain >= 2 && datain[1] == '\n') {
+			// A soft break after line endings have been normalized to LF.
+			datain += 2;
+			continue;
+		}
+
 		if (*datain == '=' && dataend - datain > 2) {
 			int a = toupper(datain[1]);
 			a -= a >= '0' && a <= '9' ? '0' : (a >= 'A' && a <= 'F'
