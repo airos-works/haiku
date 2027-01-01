@@ -1403,7 +1403,7 @@ time_t
 BDateTime::Time_t() const
 {
 	BDate date(1970, 1, 1);
-	if (date.Difference(fDate) < 0)
+	if (!IsValid() || date.Difference(fDate) < 0)
 		return -1;
 
 	tm tm_struct;
