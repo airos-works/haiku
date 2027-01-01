@@ -449,6 +449,17 @@ rule SharedLibraryFromObjects
 	LinkAgainst $(_lib) : $(3) ;
 
 	AddSharedObjectGlueCode $(_lib) : false ;
+
+	# The x86_64 linker can pack relative relocations into DT_RELR, which
+	# the runtime loader reads since 01ceb98826. Limit this to userland
+	# libraries. The boot and kernel ELF loaders do not handle DT_RELR.
+	on $(_lib) {
+		if $(PLATFORM) = haiku && $(TARGET_PACKAGING_ARCH) = x86_64
+			&& ! $(DONT_LINK_AGAINST_LIBROOT) {
+			LINKFLAGS on $(_lib) = [ on $(_lib) return $(LINKFLAGS) ]
+				-Wl,-z,pack-relative-relocs ;
+		}
+	}
 }
 
 rule SharedLibrary
