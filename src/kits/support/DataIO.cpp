@@ -383,7 +383,7 @@ BMemoryIO::WriteAt(off_t pos, const void* buffer, size_t size)
 		memcpy(fBuffer + pos, buffer, sizeWritten);
 	}
 
-	if (pos + sizeWritten > (off_t)fLength)
+	if (sizeWritten > 0 && pos + sizeWritten > (off_t)fLength)
 		fLength = pos + sizeWritten;
 
 	return sizeWritten;
