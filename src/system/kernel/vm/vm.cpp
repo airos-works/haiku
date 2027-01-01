@@ -3348,7 +3348,11 @@ vm_copy_area(team_id team, const char* name, void** _address,
 	bool sharedArea;
 
 	page_num_t wiredPages = 0;
-	vm_page_reservation wiredPagesReservation;
+	// The source can disappear or lose its last wired page while the
+	// locks are dropped. Own the reservation across all retries.
+	vm_page_reservation wiredPagesReservation = {};
+	CObjectDeleter<vm_page_reservation, void, vm_page_unreserve_pages>
+		pagesUnreserver(&wiredPagesReservation);
 
 	bool restart;
 	do {
@@ -3372,33 +3376,17 @@ vm_copy_area(team_id team, const char* name, void** _address,
 		sharedArea = (source->protection & B_SHARED_AREA) != 0
 			|| cache->type == CACHE_TYPE_DEVICE;
 
-		page_num_t oldWiredPages = wiredPages;
-		wiredPages = 0;
+		wiredPages = sharedArea ? 0 : cache->WiredPagesCount();
+		if (wiredPages > wiredPagesReservation.count) {
+			cacheLocker.Unlock();
+			locker.Unlock();
 
-		// If the source area isn't shared, count the number of wired pages in
-		// the cache and reserve as many pages.
-		if (!sharedArea) {
-			wiredPages = cache->WiredPagesCount();
-
-			if (wiredPages > oldWiredPages) {
-				cacheLocker.Unlock();
-				locker.Unlock();
-
-				if (oldWiredPages > 0)
-					vm_page_unreserve_pages(&wiredPagesReservation);
-
-				vm_page_reserve_pages(&wiredPagesReservation, wiredPages,
-					VM_PRIORITY_USER);
-
-				restart = true;
-			}
-		} else if (oldWiredPages > 0)
 			vm_page_unreserve_pages(&wiredPagesReservation);
+			vm_page_reserve_pages(&wiredPagesReservation, wiredPages,
+				VM_PRIORITY_USER);
+			restart = true;
+		}
 	} while (restart);
-
-	// unreserve pages later
-	CObjectDeleter<vm_page_reservation, void, vm_page_unreserve_pages>
-		pagesUnreserver(wiredPages > 0 ? &wiredPagesReservation : NULL);
 
 	bool writableCopy
 		= (source->protection & (B_KERNEL_WRITE_AREA | B_WRITE_AREA)) != 0;
