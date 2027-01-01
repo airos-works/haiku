@@ -1088,7 +1088,7 @@ BDate::JulianDayToDate(int32 julianDay)
 	const int32 kGregorianCalendarStart = 2299161;
 	if (julianDay >= kGregorianCalendarStart) {
 		// http://en.wikipedia.org/wiki/Julian_day#Gregorian_calendar_from_Julian_day_number
-		int32 j = julianDay + 32044;
+		int64 j = (int64)julianDay + 32044;
 		int32 dg = j % 146097;
 		int32 c = (dg / 36524 + 1) * 3 / 4;
 		int32 dc = dg - c * 36524;
@@ -1218,15 +1218,16 @@ BDate::_DateToJulianDay(int32 _year, int32 month, int32 day)
 		if (year < 0) year++;
 
 		int32 a = (14 - month) / 12;
-		int32 y = year + 4800 - a;
+		int64 y = (int64)year + 4800 - a;
 		int32 m = month + (12 * a) - 3;
 
 		// http://en.wikipedia.org/wiki/Julian_day#Calculation
 		if (year > 1582
 			|| (year == 1582 && month > 10)
 			|| (year == 1582 && month == 10 && day >= 15)) {
-			return day + (((153 * m) + 2) / 5) + (365 * y) + (y / 4) -
-				(y / 100) + (y / 400) - 32045;
+			int64 result = day + (153 * m + 2) / 5 + 365 * y + y / 4
+				- y / 100 + y / 400 - 32045;
+			return result <= INT32_MAX ? (int32)result : (int32)B_ERROR;
 		} else if (year < 1582
 			|| (year == 1582 && month < 10)
 			|| (year == 1582 && month == 10 && day <= 4)) {
