@@ -1173,7 +1173,9 @@ enum authority_parse_state {
 void
 BUrl::SetAuthority(const BString& authority)
 {
-	fAuthority = authority;
+	fUrlStringValid = false;
+	fAuthorityValid = false;
+	fUserInfoValid = false;
 
 	fUser.Truncate(0);
 	fPassword.Truncate(0);
