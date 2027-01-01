@@ -434,16 +434,16 @@ bool
 BTime::_SetTime(bigtime_t hour, bigtime_t minute, bigtime_t second,
 	bigtime_t microsecond)
 {
-	fMicroseconds = hour * kMicrosecondsPerHour +
-					minute * kMicrosecondsPerMinute +
-					second * kMicrosecondsPerSecond +
-					microsecond;
-
-	bool isValid = IsValid();
-	if (!isValid)
+	if (hour < 0 || hour >= kHoursPerDay || minute < 0 || minute >= 60
+		|| second < 0 || second >= kSecondsPerMinute || microsecond < 0
+		|| microsecond >= kMicrosecondsPerSecond) {
 		fMicroseconds = -1;
+		return false;
+	}
 
-	return isValid;
+	fMicroseconds = hour * kMicrosecondsPerHour + minute * kMicrosecondsPerMinute
+		+ second * kMicrosecondsPerSecond + microsecond;
+	return true;
 }
 
 
