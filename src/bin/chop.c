@@ -50,8 +50,8 @@
 #include <sys/stat.h>
 
 
-void chop_file (int, char *, off_t);
-void do_chop   (char *);
+int  chop_file (int, char *, off_t);
+int  do_chop   (char *);
 void usage     (void);
 
 
@@ -100,123 +100,97 @@ main(int argc, char *argv[])
 		}
 	}
 
-	do_chop(argv[argc - 1]);
-	putchar ('\n');
-	return 0;
+	int result = do_chop(argv[argc - 1]);
+	putchar('\n');
+	return result;
 }
 
 
-void
-do_chop(char *fname)
+int
+do_chop(char* name)
 {
-	// do some checks for validity
-	// then call chop_file() to do the actual read/writes
-	
-	struct stat e;
-	off_t  fsize;
-	int    fd;
-	
-	// input file must exist
-	if (stat(fname, &e) == -1) {
-		fprintf(stderr, "'%s': no such file or directory\n", fname);
-		return;
+	int fd = open(name, O_RDONLY | O_NONBLOCK);
+	if (fd < 0) {
+		perror(name);
+		return 1;
 	}
 
-	// and it must be not be a directory
-	if (S_ISDIR(e.st_mode)) {
-		fprintf(stderr, "'%s' is a directory\n", fname);
-		return;
-	}
-	
-	// needs to be big enough such that splitting it actually does something
-	fsize = e.st_size;
-	if (fsize < (KBytesPerChunk * 1024)) {
-		fprintf(stderr, "'%s': file is already small enough\n", fname);
-		return;
-	}
+	struct stat info;
+	int result = 1;
+	if (fstat(fd, &info) != 0)
+		perror(name);
+	else if (!S_ISREG(info.st_mode))
+		fprintf(stderr, "'%s' is not a regular file\n", name);
+	else if (info.st_size < KBytesPerChunk * 1024)
+		fprintf(stderr, "'%s': file is already small enough\n", name);
+	else
+		result = chop_file(fd, name, info.st_size);
 
-	// finally! chop up the file
-	fd = open(fname, O_RDONLY);
-	if (fd < 0)
-		fprintf(stderr, "can't open '%s': %s\n", fname, strerror(errno));
-	else {
-		chop_file(fd, fname, fsize);
-		close(fd);
-	}
+	close(fd);
+	return result;
 }
 
 
-void
-chop_file(int fdin, char *fname, off_t fsize)
+int
+chop_file(int input, char* name, off_t remaining)
 {
-	const off_t chunk_size = KBytesPerChunk * 1024;  // max bytes written to any output file
+	const off_t chunkSize = KBytesPerChunk * 1024;
+	printf("Chopping up %s into %" B_PRIdOFF " kbyte chunks\n", name,
+		KBytesPerChunk);
 
-	bool open_next_file = true;  // when to open a new output file
-	char fnameN[B_PATH_NAME_LENGTH];            // name of the current output file (file01, file02, etc.)
-	int  index = 0;              // used to generate the next output file name
-	int  fdout = -1;             // output file descriptor
+	for (off_t index = 0; remaining > 0; index++) {
+		char part[B_PATH_NAME_LENGTH];
+		if (snprintf(part, sizeof(part), "%s%02" B_PRIdOFF, name, index)
+			>= (int)sizeof(part)) {
+			fprintf(stderr, "Chunk name too long\n");
+			return 1;
+		}
 
-	ssize_t got;                 // size of the current data block -- i.e. from the last read()
-	ssize_t put;                 // number of bytes just written   -- i.e. from the last write()
-	off_t   needed;              // how many bytes we can safely write to the current output file
-	ssize_t avail;               // how many bytes we can safely grab from the current data block
-	off_t   curr_written = 0;    // number of bytes written to the current output file
-	off_t   total_written = 0;   // total bytes written out to all output files
+		int output = open(part, O_WRONLY | O_CREAT | O_EXCL, 0666);
+		if (output < 0) {
+			perror(part);
+			return 1;
+		}
 
-	char *beg = Block;  // pointer to the beginning of the block data to be written out
-	char *end = Block;  // end of the current block (init to beginning to force first block read)
-
-	printf("Chopping up %s into %" B_PRIdOFF " kbyte chunks\n", fname, KBytesPerChunk);
-
-	while (total_written < fsize) {
-		if (beg >= end) {
-			// read in another block
-			got = read(fdin, Block, BLOCKSIZE);
-			if (got <= 0)
+		off_t left = remaining < chunkSize ? remaining : chunkSize;
+		while (left > 0) {
+			size_t size = left < BLOCKSIZE ? (size_t)left : sizeof(Block);
+			ssize_t count = read(input, Block, size);
+			if (count < 0 && errno == EINTR)
+				continue;
+			if (count <= 0) {
+				if (count == 0)
+					errno = EIO;
+				perror(name);
 				break;
-
-			beg = Block;
-			end = Block + got - 1;
-		}
-
-		if (open_next_file) {
-			// start a new output file
-			if (snprintf(fnameN, sizeof(fnameN), "%s%02d", fname, index++)
-				>= (int)sizeof(fnameN)) {
-				fprintf(stderr, "Chunk name too long\n");
-				exit(1);
 			}
 
-			fdout = open(fnameN, O_WRONLY | O_CREAT | O_EXCL, 0666);
-			if (fdout < 0) {
-				fprintf(stderr, "unable to create chunk file '%s': %s\n", fnameN, strerror(errno));
-				exit(1);
+			ssize_t offset = 0;
+			while (offset < count) {
+				ssize_t written = write(output, Block + offset, count - offset);
+				if (written < 0 && errno == EINTR)
+					continue;
+				if (written <= 0) {
+					if (written == 0)
+						errno = EIO;
+					perror(part);
+					break;
+				}
+				offset += written;
 			}
-			curr_written = 0;
-			open_next_file = false;
+			if (offset != count)
+				break;
+			left -= count;
+			remaining -= count;
 		}
 
-		needed = chunk_size - curr_written;
-		avail  = end - beg + 1;
-		if (needed > avail)
-			needed = avail;
-
-		if (needed > 0) {
-			put = write(fdout, beg, needed);
-			beg += put;
-
-			curr_written  += put;
-			total_written += put;
-		}
-
-		if (curr_written >= chunk_size) {
-			// the current output file is full
-			close(fdout);
-			open_next_file = true;
+		int result = close(output);
+		if (result != 0)
+			perror(part);
+		if (result != 0 || left != 0) {
+			unlink(part);
+			return 1;
 		}
 	}
-
-	// close up the last output file if it's still open
-	if (!open_next_file)
-		close(fdout);
+	return 0;
 }
