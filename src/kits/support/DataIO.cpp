@@ -424,6 +424,8 @@ BMemoryIO::SetSize(off_t size)
 	if (fReadOnly)
 		return B_NOT_ALLOWED;
 
+	if (size < 0)
+		return B_BAD_VALUE;
 	if (size > (off_t)fBufferSize)
 		return B_ERROR;
 
