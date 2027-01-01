@@ -739,10 +739,12 @@ ExpressionParser::_ParseAtom()
 MAPM
 ExpressionParser::_ParseFactorial(MAPM value)
 {
-	if (fTokenizer->NextToken().type == TOKEN_FACTORIAL) {
-		fTokenizer->RewindToken();
-		_EatToken(TOKEN_FACTORIAL);
-		if (value.abs() < 1000) {
+	Token token = fTokenizer->NextToken();
+	if (token.type == TOKEN_FACTORIAL) {
+		if (value < 0 || !value.is_integer())
+			throw ParseException("out of domain", token.position);
+
+		if (value < 1000) {
 			return value.factorial();
 		} else {
 			// Use Stirling's approximation (9 term expansion)
