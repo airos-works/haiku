@@ -824,8 +824,13 @@ BNetworkAddress::IsMulticastOrgLocal() const
 bool
 BNetworkAddress::IsLinkLocal() const
 {
-	// TODO: ipv4
 	switch (fAddress.ss_family) {
+		case AF_INET:
+		{
+			uint32 address = ntohl(((sockaddr_in&)fAddress).sin_addr.s_addr);
+			return (address & 0xffff0000) == 0xa9fe0000; // 169.254.0.0/16
+		}
+
 		case AF_INET6:
 			return IN6_IS_ADDR_LINKLOCAL(&((sockaddr_in6&)fAddress).sin6_addr);
 
