@@ -77,7 +77,7 @@ decode_base64(char *out, const char *in, off_t length)
 	int i, j;
 	int outIndex = 0;
 
-	for (i = 0; i < length; i += 4) {
+	for (i = 0; i < length;) {
 		concat = 0;
 
 		for (j = 0; j < 4 && (i + j) < length; j++) {
@@ -107,9 +107,11 @@ decode_base64(char *out, const char *in, off_t length)
 				// there is an invalid character in this line - we will
 				// ignore the whole line and go to the next
 				outIndex = lastOutLine;
+				i += j;
 				while (i < length && in[i] != '\n' && in[i] != '\r')
 					i++;
-				concat = 0;
+				j = -1;
+				break;
 			}
 
 			value = value << ((3-j)*6);
@@ -117,6 +119,10 @@ decode_base64(char *out, const char *in, off_t length)
 			concat |= value;
 		}
 
+		if (j < 0)
+			continue;
+
+		i += 4;
 		if (j > 1)
 			out[outIndex++] = (concat & 0x00ff0000) >> 16;
 		if (j > 2)
