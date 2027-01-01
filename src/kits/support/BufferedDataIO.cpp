@@ -150,7 +150,7 @@ BBufferedDataIO::Read(void* buffer, size_t size)
 			fBufferSize);
 		ssize_t nextRead = fStream.Read(fBuffer, fBufferSize);
 		if (nextRead < 0)
-			return nextRead;
+			return bytesRead > 0 ? (ssize_t)bytesRead : nextRead;
 
 		fSize = nextRead;
 		TRACE("%p: retrieved %" B_PRIuSIZE " bytes from stream\n", this, fSize);
