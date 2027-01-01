@@ -979,6 +979,12 @@ status_t
 OverlayInode::Lookup(const char *name, ino_t *inodeNumber, OverlayInode **_node)
 {
 	RecursiveLocker locker(fLock);
+	if (strcmp(name, "..") == 0 && fParentID != -1) {
+		*inodeNumber = fParentID;
+		locker.Unlock();
+		return get_vnode(Volume(), *inodeNumber, (void **)_node);
+	}
+
 	if (!fHasDirents)
 		_PopulateDirents();
 
@@ -2772,17 +2778,17 @@ static status_t
 overlay_lookup(fs_volume *volume, fs_vnode *vnode, const char *name, ino_t *id)
 {
 	TRACE("lookup: \"%s\"\n", name);
-	OverlayInode *node = (OverlayInode *)vnode->private_node;
-	// attribute_overlay asks for the parent of a file to find its attribute
-	// directory. Only the lower file system knows that parent on the medium.
-	if (strcmp(name, "..") == 0 && !node->IsVirtual() && !node->IsDirectory()) {
-		fs_vnode *superVnode = node->SuperVnode();
-		if (superVnode->ops->lookup == NULL)
-			return B_UNSUPPORTED;
-		return superVnode->ops->lookup(volume->super_volume, superVnode, name, id);
+	OverlayInode *directory = (OverlayInode *)vnode->private_node;
+	OverlayInode *node;
+	status_t status = directory->Lookup(name, id, &node);
+	// attribute_overlay asks for ".." on regular files. We get our entries
+	// from read_dir(), bypassing the lower volume's lookup() which would
+	// normally record that parent (in particular on ISO 9660).
+	if (status == B_OK && strcmp(name, ".") != 0 && strcmp(name, "..") != 0
+		&& !node->IsDirectory()) {
+		node->SetParentDir(directory);
 	}
-
-	return node->Lookup(name, id);
+	return status;
 }
 
 
