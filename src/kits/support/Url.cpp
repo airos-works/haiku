@@ -149,39 +149,35 @@ BUrl::BUrl(const BUrl& base, const BString& location)
 		// special sequences such as '..' and '.' in it.  This way it can be
 		// later combined with the base.
 
+	const BUrl* querySource = &relative;
 	if (relative.HasProtocol()) {
 		SetProtocol(relative.Protocol());
 		if (relative.HasAuthority())
 			SetAuthority(relative.Authority());
 		SetPath(relative.Path());
-		SetRequest(relative.Request());
 	} else {
 		if (relative.HasAuthority()) {
 			SetAuthority(relative.Authority());
 			SetPath(relative.Path());
-			SetRequest(relative.Request());
 		} else {
 			if (relative.Path().IsEmpty()) {
 				_SetPathUnsafe(base.Path());
-				if (relative.HasRequest())
-					SetRequest(relative.Request());
-				else
-					SetRequest(base.Request());
-			} else {
-				if (relative.Path()[0] == '/')
-					SetPath(relative.Path());
-				else {
-					BString path = base._MergePath(relative.Path());
-					SetPath(path);
-				}
-				SetRequest(relative.Request());
-			}
+				if (!relative.HasRequest())
+					querySource = &base;
+			} else if (relative.Path()[0] == '/')
+				SetPath(relative.Path());
+			else
+				SetPath(base._MergePath(relative.Path()));
 
 			if (base.HasAuthority())
 				SetAuthority(base.Authority());
 		}
 		SetProtocol(base.Protocol());
 	}
+
+	// An explicitly empty query still has a '?' delimiter.
+	fRequest = querySource->Request();
+	fHasRequest = querySource->HasRequest();
 
 	if (relative.HasFragment())
 		SetFragment(relative.Fragment());
