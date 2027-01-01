@@ -21,7 +21,7 @@
 #include <sys/stat.h>
 
 
-void  display   (uint32, uint8 *, size_t);
+void  display   (uint64, uint8 *, size_t);
 void  do_hd     (char *);
 void  dump_file (FILE *);
 char *hexbytes  (uint8 *, size_t);
@@ -120,7 +120,7 @@ void
 dump_file(FILE *fp)
 {
 	size_t got;
-	uint32 offset = 0;
+	uint64 offset = 0;
 	uint8  data[16];
 	
 	while ((got = fread(data, 1, 16, fp)) == 16) {
@@ -135,9 +135,9 @@ dump_file(FILE *fp)
 
 
 void
-display(uint32 offset, uint8 *data, size_t size)
+display(uint64 offset, uint8 *data, size_t size)
 {
-	printf("%08" B_PRIx32 " ", offset);
+	printf("%08" B_PRIx64 " ", offset);
 	printf("  %s ", hexbytes(data, size));
 	printf("%16s ", printable(data, size));
 	
