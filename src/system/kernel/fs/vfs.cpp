@@ -2525,6 +2525,11 @@ vnode_path_to_vnode(struct vnode* start, char* path, bool traverseLeafLink,
 		while (*nextPath != '\0' && *nextPath != '/')
 			nextPath++;
 
+		// Reject an oversized component before lookup. Otherwise a failed
+		// lookup can return a truncated leaf to a caller creating a file.
+		if (nextPath - path >= B_FILE_NAME_LENGTH)
+			return B_NAME_TOO_LONG;
+
 		bool directoryFound = false;
 		if (*nextPath == '/') {
 			directoryFound = true;
