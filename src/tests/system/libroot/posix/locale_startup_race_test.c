@@ -89,6 +89,20 @@ run_cold()
 		;
 	__atomic_store_n(&sStart, true, __ATOMIC_RELEASE);
 
+	// Fork during first use. The child must not wait for an initializer
+	// that only exists in the parent, or fall back to UTC.
+	pid_t child = fork();
+	if (child == 0) {
+		alarm(5);
+		struct tm local;
+		_exit(localtime_r(&kTime, &local) != NULL && local.tm_hour == 7 ? 0 : 1);
+	}
+	int status;
+	if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status)
+		|| WEXITSTATUS(status) != 0) {
+		__atomic_add_fetch(&sFailures, 1, __ATOMIC_SEQ_CST);
+	}
+
 	while (__atomic_load_n(&sScans, __ATOMIC_SEQ_CST) < 1000)
 		;
 
@@ -107,6 +121,10 @@ run_cold()
 int
 main()
 {
+	// kTime is 22:13 UTC, or 07:13 the following day in Tokyo.
+	if (setenv("TZ", "Asia/Tokyo", 1) != 0)
+		return 2;
+
 	int failed = 0;
 	for (int i = 0; i < kProcesses; i++) {
 		pid_t child = fork();
