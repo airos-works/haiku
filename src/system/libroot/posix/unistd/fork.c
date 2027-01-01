@@ -170,6 +170,8 @@ fork(void)
 		__gRuntimeLoader->reinit_after_fork();
 		__heap_after_fork_child();
 		__env_after_fork_child();
+		__reinit_locale_after_fork();
+		__reinit_time_zone_after_fork();
 		__reinit_pwd_backend_after_fork();
 		__libio_reinit_locks_after_fork(lockOwnerID);
 

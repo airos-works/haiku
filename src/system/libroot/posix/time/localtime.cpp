@@ -55,20 +55,13 @@ static mutex sTimeZoneLock = MUTEX_INITIALIZER("time zone");
 static char sTimeZoneID[B_FILE_NAME_LENGTH] = { "GMT" };
 static int32 sTimeZoneGeneration;
 static bool sTimeZoneKnown;
-static pthread_once_t sTimeZoneForkHookOnce = PTHREAD_ONCE_INIT;
 
 
-static void
-reinit_time_zone_lock_after_fork()
+extern "C" void
+__reinit_time_zone_after_fork()
 {
 	mutex_init(&sTimeZoneLock, "time zone");
-}
-
-
-static void
-register_time_zone_fork_hook()
-{
-	pthread_atfork(NULL, NULL, &reinit_time_zone_lock_after_fork);
+	sTimeZoneKnown = false;
 }
 
 
@@ -82,7 +75,10 @@ update_time_zone(bool force)
 	if (GetCurrentLocaleBackend() == NULL && LocaleBackend::LoadBackend() != B_OK)
 		return;
 
-	pthread_once(&sTimeZoneForkHookOnce, &register_time_zone_fork_hook);
+	// Loading ICU and reading its time zone data can reach cancellation
+	// points. Restore cancellation only after releasing the locale locks.
+	int oldState = PTHREAD_CANCEL_DISABLE;
+	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &oldState);
 
 	LocaleBackend* backend = GetCurrentLocaleBackend();
 	mutex_lock(&sTimeZoneLock);
@@ -108,6 +104,7 @@ update_time_zone(bool force)
 	}
 
 	mutex_unlock(&sTimeZoneLock);
+	pthread_setcancelstate(oldState, NULL);
 }
 
 
