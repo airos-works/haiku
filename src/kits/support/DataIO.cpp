@@ -498,6 +498,9 @@ BMallocIO::WriteAt(off_t pos, const void* buffer, size_t size)
 	if (buffer == NULL)
 		return B_BAD_VALUE;
 
+	if (size == 0)
+		return 0;
+
 	size_t newSize = max_c(pos + (off_t)size, (off_t)fLength);
 	status_t error = B_OK;
 
