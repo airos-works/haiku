@@ -227,6 +227,6 @@ uu_decode(char *out, const char *in, off_t length)
 			inBuffer++;
 	}
 
-	return (ssize_t)(outBuffer - (uint8 *)in);
+	return (ssize_t)(outBuffer - (uint8 *)out);
 }
 
