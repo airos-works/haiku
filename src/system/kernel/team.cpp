@@ -1559,6 +1559,9 @@ copy_user_process_args(const char* const* userFlatArgs, size_t flatArgsSize,
 		free(flatArgs);
 		return B_BAD_ADDRESS;
 	}
+	// the new team gets the aligned size
+	memset((char*)flatArgs + flatArgsSize, 0,
+		_ALIGN(flatArgsSize) - flatArgsSize);
 
 	// check and relocate the array
 	status_t error = B_OK;
@@ -4316,9 +4319,14 @@ _user_exec(const char* userPath, const char* const* userFlatArgs,
 	if (team_restriction_denies(B_TEAM_RESTRICT_EXEC, "exec()"))
 		return B_NOT_ALLOWED;
 
-	if (!IS_USER_ADDRESS(userPath) || !IS_USER_ADDRESS(userFlatArgs)
-		|| user_strlcpy(path, userPath, sizeof(path)) < B_OK)
+	if (!IS_USER_ADDRESS(userPath) || !IS_USER_ADDRESS(userFlatArgs))
 		return B_BAD_ADDRESS;
+
+	const ssize_t pathLength = user_strlcpy(path, userPath, sizeof(path));
+	if (pathLength < B_OK)
+		return B_BAD_ADDRESS;
+	if ((size_t)pathLength >= sizeof(path))
+		return B_NAME_TOO_LONG;
 
 	// copy and relocate the flat arguments
 	char** flatArgs = NULL;
