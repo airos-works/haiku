@@ -54,7 +54,7 @@ status_t timecode_to_us(int hours, int minutes, int seconds, int frames, bigtime
 					*micros = bigtime_t(l_frames * ((1000000 / 29.95) + 0.5));
 					break;
 				default:
-					*micros = l_frames * 1000000 / code->fps_div;
+					*micros = bigtime_t(l_frames) * 1000000 / code->fps_div;
 					break;
 			};
 
