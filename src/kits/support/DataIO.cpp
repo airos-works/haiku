@@ -575,6 +575,10 @@ BMallocIO::SetSize(off_t size)
 		}
 	}
 
+	// A later extension within this block must not restore truncated data.
+	if (size > 0 && (size_t)size < fLength)
+		memset(fData + size, 0, min_c(fLength, fMallocSize) - (size_t)size);
+
 	fLength = size;
 	return B_OK;
 }
