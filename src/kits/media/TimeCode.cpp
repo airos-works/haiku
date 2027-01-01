@@ -465,7 +465,8 @@ BTimeCode::GetData(int *out_hours,
 	*out_minutes = fMinutes;
 	*out_seconds = fSeconds;
 	*out_frames = fFrames;
-	*out_type = fInfo.type;
+	if (out_type != NULL)
+		*out_type = fInfo.type;
 }
 
 
