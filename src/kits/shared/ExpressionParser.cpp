@@ -441,8 +441,10 @@ ExpressionParser::EvaluateToDouble(const char* expressionString)
 	if (token.type != TOKEN_END_OF_LINE)
 		throw ParseException("parse error", token.position);
 
-	char buffer[1024];
-	value.toString(buffer, sizeof(buffer) - 4);
+	// MAPM takes a precision, not a buffer length. Leave space for the
+	// sign, decimal point and exponent as well as the significant digits.
+	char buffer[kMaxDecimalPlaces + 32];
+	value.toString(buffer, kMaxDecimalPlaces);
 
 	return strtod(buffer, NULL);
 }
@@ -614,39 +616,31 @@ ExpressionParser::_ParseFunction(const Token& token)
 	if (strcasecmp("abs", token.string.String()) == 0) {
 		_InitArguments(values, 1);
 		return _ParseFactorial(values[0].abs());
-	} else if (strcasecmp("acos", token.string.String()) == 0) {
-		_InitArguments(values, 1);
-		if (fDegreeMode)
-			values[0] = values[0] * MM_PI / 180;
+	} else if (strcasecmp("acos", token.string.String()) == 0
+		|| strcasecmp("asin", token.string.String()) == 0
+		|| strcasecmp("atan", token.string.String()) == 0
+		|| strcasecmp("atan2", token.string.String()) == 0) {
+		bool twoArguments = token.string.ICompare("atan2") == 0;
+		_InitArguments(values, twoArguments ? 2 : 1);
 
-		if (values[0] < -1 || values[0] > 1)
-			throw ParseException("out of domain", token.position);
-
-		return _ParseFactorial(values[0].acos());
-	} else if (strcasecmp("asin", token.string.String()) == 0) {
-		_InitArguments(values, 1);
-		if (fDegreeMode)
-			values[0] = values[0] * MM_PI / 180;
-
-		if (values[0] < -1 || values[0] > 1)
-			throw ParseException("out of domain", token.position);
-
-		return _ParseFactorial(values[0].asin());
-	} else if (strcasecmp("atan", token.string.String()) == 0) {
-		_InitArguments(values, 1);
-		if (fDegreeMode)
-			values[0] = values[0] * MM_PI / 180;
-
-		return _ParseFactorial(values[0].atan());
-	} else if (strcasecmp("atan2", token.string.String()) == 0) {
-		_InitArguments(values, 2);
-
-		if (fDegreeMode) {
-			values[0] = values[0] * MM_PI / 180;
-			values[1] = values[1] * MM_PI / 180;
+		// Keep guard digits for the conversion to degrees. MAPM's
+		// default precision is below the 32 decimal places we display.
+		const int precision = kMaxDecimalPlaces + 8;
+		MAPM angle;
+		if (twoArguments)
+			angle = values[0].atan2(values[1], precision);
+		else if (token.string.ICompare("atan") == 0)
+			angle = values[0].atan(precision);
+		else {
+			if (values[0] < -1 || values[0] > 1)
+				throw ParseException("out of domain", token.position);
+			angle = token.string.ICompare("acos") == 0
+				? values[0].acos(precision) : values[0].asin(precision);
 		}
 
-		return _ParseFactorial(values[0].atan2(values[1]));
+		if (fDegreeMode)
+			angle = angle * 180 / MM_PI;
+		return _ParseFactorial(angle);
 	} else if (strcasecmp("cbrt", token.string.String()) == 0) {
 		_InitArguments(values, 1);
 		return _ParseFactorial(values[0].cbrt());
