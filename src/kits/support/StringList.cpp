@@ -142,6 +142,12 @@ BStringList::Remove(const BString& string, bool ignoreCase)
 bool
 BStringList::Remove(const BStringList& list, bool ignoreCase)
 {
+	if (&list == this) {
+		bool hadStrings = !IsEmpty();
+		MakeEmpty();
+		return hadStrings;
+	}
+
 	bool removedAnything = false;
 	int32 stringCount = list.CountStrings();
 	for (int32 i = 0; i < stringCount; i++)
