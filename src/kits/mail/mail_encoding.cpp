@@ -98,7 +98,7 @@ encoding_for_cte(const char *cte)
 	if (cte == NULL)
 		return no_encoding;
 
-	if (strcasecmp(cte,"uuencode") == 0)
+	if (strcasecmp(cte, "uuencode") == 0 || strcasecmp(cte, "x-uuencode") == 0)
 		return uuencode;
 	if (strcasecmp(cte,"base64") == 0)
 		return base64;
@@ -190,43 +190,49 @@ encode_qp(char *out, const char *in, off_t length, int headerMode)
 ssize_t
 uu_decode(char *out, const char *in, off_t length)
 {
-	long n;
-	uint8 *p, *inBuffer = (uint8 *)in;
-	uint8 *outBuffer = (uint8 *)out;
+	// Mail bodies are length-delimited and need not end in a NUL.
+	const char* end = in + length;
+	uint8* dest = (uint8*)out;
+	bool started = false;
 
-	inBuffer = (uint8 *)strstr((char *)inBuffer, "begin");
-	goto enterLoop;
+	while (in < end) {
+		const char* line = in;
+		while (in < end && *in != '\r' && *in != '\n')
+			in++;
+		const char* lineEnd = in;
+		while (in < end && (*in == '\r' || *in == '\n'))
+			in++;
 
-	while ((inBuffer - (uint8 *)in) <= length
-		&& strncmp((char *)inBuffer, "end", 3)) {
-		p = inBuffer;
-		n = DEC(inBuffer[0]);
-
-		for (++inBuffer; n > 0; inBuffer += 4, n -= 3) {
-			if (n >= 3) {
-				*outBuffer++ = DEC(inBuffer[0]) << 2 | DEC (inBuffer[1]) >> 4;
-				*outBuffer++ = DEC(inBuffer[1]) << 4 | DEC (inBuffer[2]) >> 2;
-				*outBuffer++ = DEC(inBuffer[2]) << 6 | DEC (inBuffer[3]);
-			} else {
-				if (n >= 1) {
-					*outBuffer++ = DEC(inBuffer[0]) << 2
-						| DEC (inBuffer[1]) >> 4;
-				}
-				if (n >= 2) {
-					*outBuffer++ = DEC(inBuffer[1]) << 4
-						| DEC (inBuffer[2]) >> 2;
-				}
-			}
+		if (!started) {
+			started = lineEnd - line >= 6 && memcmp(line, "begin ", 6) == 0;
+			continue;
 		}
-		inBuffer = p;
+		if (line == lineEnd)
+			continue;
+		if (lineEnd - line == 3 && memcmp(line, "end", 3) == 0)
+			break;
 
-	enterLoop:
-		while (inBuffer[0] != '\n' && inBuffer[0] != '\r' && inBuffer[0] != 0)
-			inBuffer++;
-		while (inBuffer[0] == '\n' || inBuffer[0] == '\r')
-			inBuffer++;
+		int count = DEC(*line);
+		line++;
+		if (count == 0)
+			break;
+
+		while (count > 0) {
+			int bytes = count < 3 ? count : 3;
+			if (lineEnd - line < bytes + 1)
+				return dest - (uint8*)out;
+
+			*dest++ = DEC(line[0]) << 2 | DEC(line[1]) >> 4;
+			if (bytes >= 2)
+				*dest++ = DEC(line[1]) << 4 | DEC(line[2]) >> 2;
+			if (bytes == 3)
+				*dest++ = DEC(line[2]) << 6 | DEC(line[3]);
+
+			count -= bytes;
+			if (count > 0)
+				line += 4;
+		}
 	}
 
-	return (ssize_t)(outBuffer - (uint8 *)out);
+	return dest - (uint8*)out;
 }
-
