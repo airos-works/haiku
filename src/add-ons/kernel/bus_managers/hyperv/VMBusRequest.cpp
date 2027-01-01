@@ -88,7 +88,12 @@ VMBusRequest::Wait(ConditionVariableEntry* waitEntry)
 	if (fResponseType == VMBUS_MSGTYPE_INVALID)
 		return B_OK;
 
-	return waitEntry->Wait(B_RELATIVE_TIMEOUT | B_CAN_INTERRUPT, VMBUS_TIMEOUT);
+	status_t status = waitEntry->Wait(B_RELATIVE_TIMEOUT | B_CAN_INTERRUPT, VMBUS_TIMEOUT);
+	// After success the caller can delete this request immediately. On
+	// timeout or interruption _CancelRequest() also takes the list lock.
+	if (status == B_OK)
+		fConditionVariable.WaitForNotifications();
+	return status;
 }
 
 
