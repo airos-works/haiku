@@ -29,7 +29,7 @@ int gCurrentFile;
 void
 usage()
 {
-	printf("usage: %s [-P] [-p] attr filename1 [filename2...]\n"
+	printf("usage: %s [-P] [-p] [--] attr filename1 [filename2...]\n"
 		"\t'attr' is the name of an attribute of the file\n"
 		"\t-P : Don't resolve links\n"
 		"\tIf '-p' is specified, 'attr' is regarded as a pattern.\n", kProgramName);
@@ -95,20 +95,21 @@ main(int argc, const char **argv)
 	bool isPattern = false;
 	bool resolveLinks = true;
 
-	/* get all options */
-
-	while (*++argv) {
-		const char *arg = *argv;
+	while (argc > 1 && argv[1][0] == '-') {
+		argv++;
 		argc--;
-		if (*arg != '-')
+		if (strcmp(*argv, "--") == 0)
 			break;
-		if (!strcmp(arg, "-P"))
+		if (strcmp(*argv, "-P") == 0)
 			resolveLinks = false;
-		else if (!strcmp(arg, "-p"))
+		else if (strcmp(*argv, "-p") == 0)
 			isPattern = true;
+		else
+			usage();
 	}
 
-	// Make sure we have the minimum number of arguments.
+	argv++;
+	argc--;
 	if (argc < 2)
 		usage();
 
