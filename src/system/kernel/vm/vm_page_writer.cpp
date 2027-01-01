@@ -224,6 +224,7 @@ PageWriteWrapper::SetTo(vm_page* page)
 
 	fPage->busy = true;
 	fPage->busy_io = true;
+	fPage->writeback = true;
 
 	// We have a modified page -- however, while we're writing it back,
 	// the page might still be mapped. In order not to lose any changes to the
@@ -277,6 +278,7 @@ PageWriteWrapper::Done(const PageWriteTransfer& transfer, status_t* _error)
 
 	DEBUG_PAGE_ACCESS_START(fPage);
 
+	fPage->writeback = false;
 	fPage->busy = false;
 		// Set unbusy and notify later by hand.
 
@@ -1029,8 +1031,10 @@ static const bigtime_t kBusyPageWaitLimit = 10 * 1000 * 1000;
 static inline bool
 busy_page_may_be_modified(vm_page* page)
 {
-	return page->State() == PAGE_STATE_MODIFIED || page->modified
-		|| page->IsMapped();
+	// Unmapping the last mapping can move the page to the cached queue
+	// after SetTo() cleared the dirty bit but before the transfer finishes.
+	return page->writeback || page->State() == PAGE_STATE_MODIFIED
+		|| page->modified || page->IsMapped();
 }
 
 
