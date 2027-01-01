@@ -137,7 +137,10 @@ BBufferedDataIO::Read(void* buffer, size_t size)
 
 	if (size > fBufferSize || fBuffer == NULL) {
 		// request is larger than our buffer, just fill it directly
-		return fStream.Read(buffer, size);
+		ssize_t result = fStream.Read(buffer, size);
+		if (result < 0)
+			return bytesRead > 0 ? (ssize_t)bytesRead : result;
+		return bytesRead + result;
 	}
 
 	if (size > 0) {
