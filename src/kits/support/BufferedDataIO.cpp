@@ -98,7 +98,7 @@ BBufferedDataIO::Flush()
 		return B_PARTIAL_WRITE;
 	}
 
-	return B_OK;
+	return bytesWritten;
 }
 
 
@@ -203,7 +203,7 @@ BBufferedDataIO::Write(const void* buffer, size_t size)
 		if ((fPosition + fSize) == fBufferSize) {
 			status_t status = Flush();
 			if (status != B_OK)
-				return bytesWritten;
+				return bytesWritten > 0 ? (ssize_t)bytesWritten : status;
 		}
 	}
 
