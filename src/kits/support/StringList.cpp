@@ -174,15 +174,14 @@ bool
 BStringList::Remove(int32 index, int32 count)
 {
 	int32 stringCount = fStrings.CountItems();
-	if (index < 0 || index > stringCount)
+	if (index < 0 || index >= stringCount || count <= 0)
 		return false;
 
 	int32 end = index + std::min(stringCount - index, count);
 	for (int32 i = index; i < end; i++)
 		BString::Private::DecrementDataRefCount((char*)fStrings.ItemAt(i));
 
-	fStrings.RemoveItems(index, end - index);
-	return true;
+	return fStrings.RemoveItems(index, end - index);
 }
 
 
