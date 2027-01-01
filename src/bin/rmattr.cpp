@@ -112,6 +112,7 @@ main(int argc, const char **argv)
 	if (argc < 2)
 		usage();
 
+	int result = 0;
 	for (int32 i = 1; i < argc; i++) {
 		int fd = open(argv[i], O_RDONLY | (resolveLinks ? 0 : O_NOTRAVERSE));
 		if (fd < 0) {
@@ -121,6 +122,7 @@ main(int argc, const char **argv)
 		}
 
 		if (remove_attribute(fd, argv[0], isPattern) != B_OK) {
+			result = 1;
 			fprintf(stderr, "%s: error removing attribute %s from %s: %s\n", 
 				kProgramName, argv[0], argv[i], strerror(errno));
 		}
@@ -128,5 +130,5 @@ main(int argc, const char **argv)
 		close(fd);
 	}
 
-	return 0;
+	return result;
 }
