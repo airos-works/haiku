@@ -206,7 +206,12 @@ main(int argc, char** argv)
 	void* low = (void*)0x10000000;
 	area_id lowArea = create_area("low", &low, B_BASE_ADDRESS, size, B_NO_LOCK,
 		B_READ_AREA | B_WRITE_AREA);
+#if defined(__riscv)
+	// Sv39 has 256 GiB of user space, with stacks starting at 192 GiB.
+	void* high = (void*)0x2f00000000;
+#else
 	void* high = (void*)0x7f0000000000;
+#endif
 	area_id highArea = create_area("high", &high, B_BASE_ADDRESS, size,
 		B_NO_LOCK, B_READ_AREA | B_WRITE_AREA);
 	if (sWindows == MAP_FAILED || lowArea < 0 || highArea < 0) {
