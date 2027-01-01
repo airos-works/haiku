@@ -336,8 +336,6 @@ private:
 		bool				fIsAttribute;
 		bool				fIsModified;
 		bool				fIsDataModified;
-		int32				fIsPinned;
-		int32				fIsUnlinked;
 		int32				fAttributeRefs;
 };
 
@@ -647,8 +645,6 @@ OverlayInode::OverlayInode(OverlayVolume *volume, fs_vnode *superVnode,
 		fIsAttribute(attribute),
 		fIsModified(false),
 		fIsDataModified(false),
-		fIsPinned(0),
-		fIsUnlinked(0),
 		fAttributeRefs(1)
 {
 	TRACE("inode created %" B_PRIdINO "\n", fInodeNumber);
@@ -731,22 +727,7 @@ OverlayInode::SetModified()
 void
 OverlayInode::Pin()
 {
-	if (atomic_get(&fIsUnlinked) != 0 || atomic_get(&fIsPinned) != 0)
-		return;
-
-	// The reference comes first: Unlink() puts it as soon as the node is
-	// marked. (The caller has one, so putting ours never is the last.)
-	acquire_vnode(Volume(), fInodeNumber);
-	if (atomic_get_and_set(&fIsPinned, 1) != 0) {
-		put_vnode(Volume(), fInodeNumber);
-		return;
-	}
-
-	// unlinked meanwhile, maybe before it saw that the node is pinned
-	if (atomic_get(&fIsUnlinked) != 0
-		&& atomic_get_and_set(&fIsPinned, 0) != 0) {
-		put_vnode(Volume(), fInodeNumber);
-	}
+	vfs_pin_vnode(Volume()->id, fInodeNumber);
 }
 
 
@@ -776,9 +757,6 @@ OverlayInode::Unlink()
 	if (status == B_OK) {
 		fStat.st_nlink = 0;
 		fName = NULL;
-		atomic_set(&fIsUnlinked, 1);
-		if (atomic_get_and_set(&fIsPinned, 0) != 0)
-			put_vnode(Volume(), fInodeNumber);
 	}
 	return status;
 }
@@ -2708,29 +2686,8 @@ overlay_put_vnode(fs_volume *volume, fs_vnode *vnode, bool reenter)
 {
 	TRACE("put_vnode\n");
 	OverlayInode *node = (OverlayInode *)vnode->private_node;
-	if (node->IsVirtual() || node->IsModified()) {
-		panic("loosing virtual/modified node\n");
-		delete node;
-		return B_OK;
-	}
-
-	status_t result = B_OK;
-	fs_vnode *superVnode = node->SuperVnode();
-	if (superVnode->ops->put_vnode != NULL) {
-		result = superVnode->ops->put_vnode(volume->super_volume, superVnode,
-			reenter);
-	}
-
-	delete node;
-	return result;
-}
-
-
-static status_t
-overlay_remove_vnode(fs_volume *volume, fs_vnode *vnode, bool reenter)
-{
-	TRACE("remove_vnode\n");
-	OverlayInode *node = (OverlayInode *)vnode->private_node;
+	// Modified nodes remain pinned until the volume is unmounted or the
+	// entry is unlinked. Virtual nodes have no lower vnode to release.
 	if (node->IsVirtual()) {
 		delete node;
 		return B_OK;
@@ -3457,7 +3414,7 @@ static fs_vnode_ops sOverlayVnodeOps = {
 	&overlay_get_vnode_name,
 
 	&overlay_put_vnode,
-	&overlay_remove_vnode,
+	&overlay_put_vnode,
 
 	&overlay_can_page,
 	&overlay_read_pages,

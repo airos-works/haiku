@@ -4211,6 +4211,27 @@ put_vnode(fs_volume* volume, ino_t vnodeID)
 }
 
 
+/*!	Keep a vnode whose data only exists in memory resident until unlink or
+	unmount. The caller holds a reference. Pinning is idempotent, including
+	when the last mapping goes away concurrently with unlink.
+*/
+extern "C" void
+vfs_pin_vnode(dev_t mountID, ino_t vnodeID)
+{
+	ReadLocker locker(sVnodeLock);
+	Vnode* vnode = lookup_vnode(mountID, vnodeID);
+	if (vnode == NULL) {
+		panic("vfs_pin_vnode(): caller has no reference to the vnode");
+		return;
+	}
+	AutoLocker<Vnode> nodeLocker(vnode);
+	if (!vnode->IsRemoved() && !vnode->IsPinned()) {
+		inc_vnode_ref_count(vnode);
+		vnode->SetPinned(true);
+	}
+}
+
+
 extern "C" status_t
 remove_vnode(fs_volume* volume, ino_t vnodeID)
 {
@@ -4228,6 +4249,12 @@ remove_vnode(fs_volume* volume, ino_t vnodeID)
 	vnode->Lock();
 
 	vnode->SetRemoved(true);
+	if (vnode->IsPinned()) {
+		// The caller still holds a reference to the node.
+		ASSERT(vnode->ref_count > 1);
+		vnode->SetPinned(false);
+		atomic_add(&vnode->ref_count, -1);
+	}
 	bool removeUnpublished = false;
 
 	if (vnode->IsUnpublished()) {
@@ -8806,6 +8833,8 @@ try_to_unmount(char* path, dev_t& mountID, uint32 flags, bool kernel,
 				refCount--;
 			if (vnode == mount->root_vnode)
 				refCount--;
+			if (vnode->IsPinned())
+				refCount--;
 
 			if (refCount != 0) {
 				if (!busy) {
@@ -8869,6 +8898,13 @@ try_to_unmount(char* path, dev_t& mountID, uint32 flags, bool kernel,
 
 	VnodeList::Iterator iterator = mount->vnodes.GetIterator();
 	while (struct vnode* vnode = iterator.Next()) {
+		// Only drop the pin once the unmount can no longer fail. During
+		// the busy check another user may still need the modified data.
+		if (vnode->IsPinned()) {
+			vnode->SetPinned(false);
+			atomic_add(&vnode->ref_count, -1);
+		}
+
 		// Remove all covers/covered_by links from other mounts' nodes to this
 		// vnode and adjust the node ref count accordingly. We will release the
 		// references to the external vnodes below.

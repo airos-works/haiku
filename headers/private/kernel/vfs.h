@@ -102,6 +102,7 @@ status_t	vfs_lookup_vnode(dev_t mountID, ino_t vnodeID,
 				struct vnode **_vnode);
 void		vfs_put_vnode(struct vnode *vnode);
 void		vfs_acquire_vnode(struct vnode *vnode);
+void		vfs_pin_vnode(dev_t mountID, ino_t vnodeID);
 status_t	vfs_get_cookie_from_fd(int fd, void **_cookie);
 bool		vfs_can_page(struct vnode *vnode, void *cookie);
 status_t	vfs_read_pages(struct vnode *vnode, void *cookie, off_t pos,
