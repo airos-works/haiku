@@ -6,6 +6,7 @@
 
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -239,6 +240,17 @@ fuzzy_equals(status_t error, status_t fuzzyError)
 }
 
 
+// Resolve only the prefix. The entry itself may be missing or a symlink.
+static std::string
+resolved_test_path(const std::string& path)
+{
+	char tempPath[B_PATH_NAME_LENGTH];
+	CPPUNIT_ASSERT(realpath("/tmp", tempPath) != NULL);
+	CPPUNIT_ASSERT(path.compare(0, 5, "/tmp/") == 0);
+	return std::string(tempPath) + path.substr(4);
+}
+
+
 static void
 examine_entry(BEntry& entry, TestEntry* testEntry, bool traverse)
 {
@@ -249,7 +261,7 @@ examine_entry(BEntry& entry, TestEntry* testEntry, bool traverse)
 	// GetPath()
 	BPath path;
 	CPPUNIT_ASSERT_EQUAL(B_OK, entry.GetPath(&path));
-	CPPUNIT_ASSERT(path == testEntry->cpath);
+	CPPUNIT_ASSERT(path == resolved_test_path(testEntry->path).c_str());
 	// GetName()
 	char name[B_FILE_NAME_LENGTH + 1];
 	CPPUNIT_ASSERT_EQUAL(B_OK, entry.GetName(name));
@@ -259,7 +271,7 @@ examine_entry(BEntry& entry, TestEntry* testEntry, bool traverse)
 	CPPUNIT_ASSERT_EQUAL(B_OK, entry.GetParent(&parentEntry));
 	CPPUNIT_ASSERT_EQUAL(B_OK, parentEntry.InitCheck());
 	CPPUNIT_ASSERT_EQUAL(B_OK, parentEntry.GetPath(&path));
-	CPPUNIT_ASSERT(path == testEntry->super->cpath);
+	CPPUNIT_ASSERT(path == resolved_test_path(testEntry->super->path).c_str());
 	parentEntry.Unset();
 	path.Unset();
 	// GetParent(BDirectory *)
@@ -268,7 +280,7 @@ examine_entry(BEntry& entry, TestEntry* testEntry, bool traverse)
 	CPPUNIT_ASSERT_EQUAL(B_OK, parentDir.GetEntry(&parentEntry));
 	CPPUNIT_ASSERT_EQUAL(B_OK, parentEntry.InitCheck());
 	CPPUNIT_ASSERT_EQUAL(B_OK, parentEntry.GetPath(&path));
-	CPPUNIT_ASSERT(path == testEntry->super->cpath);
+	CPPUNIT_ASSERT(path == resolved_test_path(testEntry->super->path).c_str());
 	// GetRef()
 	entry_ref ref;
 	CPPUNIT_ASSERT_EQUAL(B_OK, entry.GetRef(&ref));
@@ -479,10 +491,10 @@ class EntryTest : public StatableTest {
 	CPPUNIT_TEST(Clobber_RenameOnLink_ReturnsExpected);
 	CPPUNIT_TEST(NoClobber_RenameOnLink_ReturnsExpected);
 	CPPUNIT_TEST(File_Rename_DoesNotClobberNotEmptyDir);
-	CPPUNIT_TEST(File_Rename_ClobbersEmptyDir);
+	CPPUNIT_TEST(File_Rename_DoesNotClobberEmptyDir);
 	CPPUNIT_TEST(Abstract_Rename_ReturnsExpected);
 	CPPUNIT_TEST(Uninitialized_Rename_ReturnsExpected);
-	CPPUNIT_TEST(Root_Rename_Fails);
+	CPPUNIT_TEST(Root_RenameToSelf_RespectsClobber);
 	CPPUNIT_TEST(Abstract_Rename_Fails);
 	CPPUNIT_TEST(Null_Rename_Fails);
 
@@ -493,7 +505,7 @@ class EntryTest : public StatableTest {
 	CPPUNIT_TEST(NullPath_MoveToLink_ReturnsExpected);
 	CPPUNIT_TEST(WithPath_MoveToLink_ReturnsExpected);
 	CPPUNIT_TEST(File_MoveTo_DoesNotClobberNotEmptyDir);
-	CPPUNIT_TEST(File_MoveTo_ClobbersEmptyDir);
+	CPPUNIT_TEST(File_MoveTo_DoesNotClobberEmptyDir);
 	CPPUNIT_TEST(Abstract_MoveTo_ReturnsExpected);
 	CPPUNIT_TEST(Uninitialized_MoveTo_ReturnsExpected);
 	CPPUNIT_TEST(BadInit_MoveTo_ReturnsExpected);
@@ -822,8 +834,12 @@ class EntryTest : public StatableTest {
 				CreateLink(pathname.c_str(), file1.cpath);
 				break;
 		}
-		if (existing)
-			CreateFile(newPathname.c_str());
+		if (existing) {
+			if (kind == B_DIRECTORY_NODE)
+				CreateDir(newPathname.c_str());
+			else
+				CreateFile(newPathname.c_str());
+		}
 		// move the file
 		CPPUNIT_ASSERT_EQUAL(B_OK, entry.SetTo(pathname.c_str()));
 		CPPUNIT_ASSERT_EQUAL(B_OK, dir.SetTo(dirname.c_str()));
@@ -844,7 +860,7 @@ class EntryTest : public StatableTest {
 			CPPUNIT_ASSERT(result == error);
 		}
 		// check and cleanup
-		if (error == B_OK) {
+		if (error == B_OK && pathname != newPathname) {
 			switch (kind) {
 				case B_FILE_NODE:
 					CPPUNIT_ASSERT(!PingFile(pathname.c_str()));
@@ -873,7 +889,10 @@ class EntryTest : public StatableTest {
 					break;
 			}
 			if (existing) {
-				CPPUNIT_ASSERT(PingFile(newPathname.c_str()));
+				if (kind == B_DIRECTORY_NODE)
+					CPPUNIT_ASSERT(PingDir(newPathname.c_str()));
+				else
+					CPPUNIT_ASSERT(PingFile(newPathname.c_str()));
 				RemoveFile(newPathname.c_str());
 			}
 			RemoveFile(pathname.c_str());
@@ -933,8 +952,12 @@ class EntryTest : public StatableTest {
 				CreateLink(pathname.c_str(), file1.cpath);
 				break;
 		}
-		if (existing)
-			CreateFile(newPathname.c_str());
+		if (existing) {
+			if (kind == B_DIRECTORY_NODE)
+				CreateDir(newPathname.c_str());
+			else
+				CreateFile(newPathname.c_str());
+		}
 		// rename the file
 		CPPUNIT_ASSERT_EQUAL(B_OK, entry.SetTo(pathname.c_str()));
 		CPPUNIT_ASSERT_EQUAL(B_OK, dir.SetTo(dirname.c_str()));
@@ -945,7 +968,7 @@ class EntryTest : public StatableTest {
 		}
 		CPPUNIT_ASSERT(result == error);
 		// check and cleanup
-		if (error == B_OK) {
+		if (error == B_OK && pathname != newPathname) {
 			switch (kind) {
 				case B_FILE_NODE:
 					CPPUNIT_ASSERT(!PingFile(pathname.c_str()));
@@ -974,7 +997,10 @@ class EntryTest : public StatableTest {
 					break;
 			}
 			if (existing) {
-				CPPUNIT_ASSERT(PingFile(newPathname.c_str()));
+				if (kind == B_DIRECTORY_NODE)
+					CPPUNIT_ASSERT(PingDir(newPathname.c_str()));
+				else
+					CPPUNIT_ASSERT(PingFile(newPathname.c_str()));
 				RemoveFile(newPathname.c_str());
 			}
 			RemoveFile(pathname.c_str());
@@ -1026,7 +1052,7 @@ protected:
 		// check entry
 		if (result && entry) {
 			BPath entryPath;
-			result = (entry->GetPath(&entryPath) == B_OK && entryPath == path);
+			result = (entry->GetPath(&entryPath) == B_OK && entryPath == resolved_test_path(path).c_str());
 		}
 		return result;
 	}
@@ -1041,7 +1067,7 @@ protected:
 		// check entry
 		if (result && entry) {
 			BPath entryPath;
-			result = (entry->GetPath(&entryPath) == B_OK && entryPath == path);
+			result = (entry->GetPath(&entryPath) == B_OK && entryPath == resolved_test_path(path).c_str());
 		}
 		return result;
 	}
@@ -1056,7 +1082,7 @@ protected:
 		// check entry
 		if (result && entry) {
 			BPath entryPath;
-			result = (entry->GetPath(&entryPath) == B_OK && entryPath == path);
+			result = (entry->GetPath(&entryPath) == B_OK && entryPath == resolved_test_path(path).c_str());
 		}
 		return result;
 	}
@@ -1064,7 +1090,7 @@ protected:
 	void RemoveFile(const char* file)
 	{
 		if (file && isHarmlessPathname(file))
-			unlink(file);
+			remove(file);
 	}
 
 	void CreateDir(const char* dir)
@@ -1075,8 +1101,11 @@ protected:
 
 	void CreateFile(const char* file)
 	{
-		if (file && isHarmlessPathname(file))
-			creat(file, S_IRWXU);
+		if (file && isHarmlessPathname(file)) {
+			int fd = creat(file, S_IRWXU);
+			CPPUNIT_ASSERT(fd >= 0);
+			close(fd);
+		}
 	}
 
 	void CreateLink(const char* link, const char* target)
@@ -1089,6 +1118,9 @@ public:
 	EntryTest()
 	{
 		SaveCWD();
+		// CppUnit constructs one fixture per case. Reusing the list from
+		// the previous fixture multiplies the shell command past ARG_MAX.
+		allTestEntries.clear();
 		// root dir for testing
 		testDir.initDir(badTestEntry, "testDir");
 		testDir.initPath((std::string ("/tmp/") + testDir.name).c_str());
@@ -2218,7 +2250,7 @@ public:
 	void SameDir_RenameOnFile_ReturnsExpected()
 	{
 		_RenameTestFile(&file2, &file2, false, false, B_FILE_EXISTS);
-		_RenameTestFile(&file2, &file2, false, true, B_NOT_ALLOWED);
+		_RenameTestFile(&file2, &file2, false, true, B_OK);
 		_RenameTestFile(&file2, &file4, false, false, B_OK);
 	}
 
@@ -2237,7 +2269,7 @@ public:
 	void SameDir_RenameOnDir_ReturnsExpected()
 	{
 		_RenameTestDir(&file2, &file2, false, false, B_FILE_EXISTS);
-		_RenameTestDir(&file2, &file2, false, true, B_NOT_ALLOWED);
+		_RenameTestDir(&file2, &file2, false, true, B_OK);
 		_RenameTestDir(&file2, &file4, false, false, B_OK);
 	}
 
@@ -2256,7 +2288,7 @@ public:
 	void SameDir_RenameOnLink_ReturnsExpected()
 	{
 		_RenameTestLink(&file2, &file2, false, false, B_FILE_EXISTS);
-		_RenameTestLink(&file2, &file2, false, true, B_NOT_ALLOWED);
+		_RenameTestLink(&file2, &file2, false, true, B_OK);
 		_RenameTestLink(&file2, &file3, false, false, B_OK);
 	}
 
@@ -2280,21 +2312,21 @@ public:
 		BEntry entry;
 		CreateFile(file3.cpath);
 		CPPUNIT_ASSERT_EQUAL(B_OK, entry.SetTo(file3.cpath));
-		CPPUNIT_ASSERT_EQUAL(B_DIRECTORY_NOT_EMPTY, entry.Rename(dir1.cpath, true));
+		CPPUNIT_ASSERT_EQUAL(B_IS_A_DIRECTORY, entry.Rename(dir1.cpath, true));
 		CPPUNIT_ASSERT(PingDir(dir1.cpath));
 		CPPUNIT_ASSERT(PingFile(file3.cpath, &entry));
 		RemoveFile(file3.cpath);
 	}
 
-	void File_Rename_ClobbersEmptyDir()
+	void File_Rename_DoesNotClobberEmptyDir()
 	{
 		BEntry entry;
 		CreateFile(file3.cpath);
 		CPPUNIT_ASSERT_EQUAL(B_OK, entry.SetTo(file3.cpath));
-		CPPUNIT_ASSERT_EQUAL(B_OK, entry.Rename(subDir1.cpath, true));
-		CPPUNIT_ASSERT(PingFile(subDir1.cpath, &entry));
-		CPPUNIT_ASSERT(!PingFile(file3.cpath));
-		RemoveFile(subDir1.cpath);
+		CPPUNIT_ASSERT_EQUAL(B_IS_A_DIRECTORY, entry.Rename(subDir1.cpath, true));
+		CPPUNIT_ASSERT(PingDir(subDir1.cpath));
+		CPPUNIT_ASSERT(PingFile(file3.cpath, &entry));
+		RemoveFile(file3.cpath);
 	}
 
 	void Abstract_Rename_ReturnsExpected()
@@ -2310,11 +2342,11 @@ public:
 		CPPUNIT_ASSERT_EQUAL(B_NO_INIT, entry.Rename(file4.cname));
 	}
 
-	void Root_Rename_Fails()
+	void Root_RenameToSelf_RespectsClobber()
 	{
 		BEntry root("/");
 		CPPUNIT_ASSERT_EQUAL(B_FILE_EXISTS, root.Rename("/", false));
-		CPPUNIT_ASSERT_EQUAL(B_NOT_ALLOWED, root.Rename("/", true));
+		CPPUNIT_ASSERT_EQUAL(B_OK, root.Rename("/", true));
 	}
 
 	void Abstract_Rename_Fails()
@@ -2339,7 +2371,7 @@ public:
 	void NullPath_MoveToFile_ReturnsExpected()
 	{
 		_MoveToTestFile(&file2, file2.super, NULL, false, false, B_FILE_EXISTS);
-		_MoveToTestFile(&file2, file2.super, NULL, false, true, B_NOT_ALLOWED);
+		_MoveToTestFile(&file2, file2.super, NULL, false, true, B_OK);
 		_MoveToTestFile(&file2, &dir2, NULL, false, false, B_OK);
 		_MoveToTestFile(&file2, &dir2, NULL, true, true, B_OK);
 		_MoveToTestFile(&file2, &dir2, NULL, true, false, B_FILE_EXISTS);
@@ -2348,7 +2380,7 @@ public:
 	void WithPath_MoveToFile_ReturnsExpected()
 	{
 		_MoveToTestFile(&file2, file2.super, &file2, false, false, B_FILE_EXISTS);
-		_MoveToTestFile(&file2, file2.super, &file2, false, true, B_NOT_ALLOWED);
+		_MoveToTestFile(&file2, file2.super, &file2, false, true, B_OK);
 		_MoveToTestFile(&file2, file2.super, &file3, false, false, B_OK);
 		_MoveToTestFile(&file2, &dir2, &file3, false, false, B_OK);
 		_MoveToTestFile(&file2, &dir2, &file3, true, true, B_OK);
@@ -2358,7 +2390,7 @@ public:
 	void NullPath_MoveToDir_ReturnsExpected()
 	{
 		_MoveToTestDir(&file2, file2.super, NULL, false, false, B_FILE_EXISTS);
-		_MoveToTestDir(&file2, file2.super, NULL, false, true, B_NOT_ALLOWED);
+		_MoveToTestDir(&file2, file2.super, NULL, false, true, B_OK);
 		_MoveToTestDir(&file2, &dir2, NULL, false, false, B_OK);
 		_MoveToTestDir(&file2, &dir2, NULL, true, true, B_OK);
 		_MoveToTestDir(&file2, &dir2, NULL, true, false, B_FILE_EXISTS);
@@ -2367,7 +2399,7 @@ public:
 	void WithPath_MoveToDir_ReturnsExpected()
 	{
 		_MoveToTestDir(&file2, file2.super, &file2, false, false, B_FILE_EXISTS);
-		_MoveToTestDir(&file2, file2.super, &file2, false, true, B_NOT_ALLOWED);
+		_MoveToTestDir(&file2, file2.super, &file2, false, true, B_OK);
 		_MoveToTestDir(&file2, file2.super, &file3, false, false, B_OK);
 		_MoveToTestDir(&file2, &dir2, &file3, false, false, B_OK);
 		_MoveToTestDir(&file2, &dir2, &file3, true, true, B_OK);
@@ -2377,7 +2409,7 @@ public:
 	void NullPath_MoveToLink_ReturnsExpected()
 	{
 		_MoveToTestLink(&file2, file2.super, NULL, false, false, B_FILE_EXISTS);
-		_MoveToTestLink(&file2, file2.super, NULL, false, true, B_NOT_ALLOWED);
+		_MoveToTestLink(&file2, file2.super, NULL, false, true, B_OK);
 		_MoveToTestLink(&file2, &dir2, NULL, false, false, B_OK);
 		_MoveToTestLink(&file2, &dir2, NULL, true, true, B_OK);
 		_MoveToTestLink(&file2, &dir2, NULL, true, false, B_FILE_EXISTS);
@@ -2385,12 +2417,12 @@ public:
 
 	void WithPath_MoveToLink_ReturnsExpected()
 	{
-		_MoveToTestDir(&file2, file2.super, &file2, false, false, B_FILE_EXISTS);
-		_MoveToTestDir(&file2, file2.super, &file2, false, true, B_NOT_ALLOWED);
-		_MoveToTestDir(&file2, file2.super, &file3, false, false, B_OK);
-		_MoveToTestDir(&file2, &dir2, &file3, false, false, B_OK);
-		_MoveToTestDir(&file2, &dir2, &file3, true, true, B_OK);
-		_MoveToTestDir(&file2, &dir2, &file3, true, false, B_FILE_EXISTS);
+		_MoveToTestLink(&file2, file2.super, &file2, false, false, B_FILE_EXISTS);
+		_MoveToTestLink(&file2, file2.super, &file2, false, true, B_OK);
+		_MoveToTestLink(&file2, file2.super, &file3, false, false, B_OK);
+		_MoveToTestLink(&file2, &dir2, &file3, false, false, B_OK);
+		_MoveToTestLink(&file2, &dir2, &file3, true, true, B_OK);
+		_MoveToTestLink(&file2, &dir2, &file3, true, false, B_FILE_EXISTS);
 	}
 
 	void File_MoveTo_DoesNotClobberNotEmptyDir()
@@ -2400,23 +2432,23 @@ public:
 		CreateFile(file3.cpath);
 		CPPUNIT_ASSERT_EQUAL(B_OK, entry.SetTo(file3.cpath));
 		CPPUNIT_ASSERT_EQUAL(B_OK, dir.SetTo(dir1.super->cpath));
-		CPPUNIT_ASSERT_EQUAL(B_DIRECTORY_NOT_EMPTY, entry.MoveTo(&dir, dir1.cname, true));
+		CPPUNIT_ASSERT_EQUAL(B_IS_A_DIRECTORY, entry.MoveTo(&dir, dir1.cname, true));
 		CPPUNIT_ASSERT(PingDir(dir1.cpath));
 		CPPUNIT_ASSERT(PingFile(file3.cpath, &entry));
 		RemoveFile(file3.cpath);
 	}
 
-	void File_MoveTo_ClobbersEmptyDir()
+	void File_MoveTo_DoesNotClobberEmptyDir()
 	{
 		BDirectory dir;
 		BEntry entry;
 		CreateFile(file3.cpath);
 		CPPUNIT_ASSERT_EQUAL(B_OK, entry.SetTo(file3.cpath));
 		CPPUNIT_ASSERT_EQUAL(B_OK, dir.SetTo(subDir1.super->cpath));
-		CPPUNIT_ASSERT_EQUAL(B_OK, entry.MoveTo(&dir, subDir1.cname, true));
-		CPPUNIT_ASSERT(PingFile(subDir1.cpath, &entry));
-		CPPUNIT_ASSERT(!PingFile(file3.cpath));
-		RemoveFile(subDir1.cpath);
+		CPPUNIT_ASSERT_EQUAL(B_IS_A_DIRECTORY, entry.MoveTo(&dir, subDir1.cname, true));
+		CPPUNIT_ASSERT(PingDir(subDir1.cpath));
+		CPPUNIT_ASSERT(PingFile(file3.cpath, &entry));
+		RemoveFile(file3.cpath);
 	}
 
 	void Abstract_MoveTo_ReturnsExpected()

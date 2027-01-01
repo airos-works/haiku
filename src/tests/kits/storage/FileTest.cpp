@@ -4,6 +4,9 @@
  */
 
 
+#include <errno.h>
+#include <unistd.h>
+
 #include <Directory.h>
 #include <Entry.h>
 #include <File.h>
@@ -124,9 +127,9 @@ protected:
 		CPPUNIT_ASSERT_MESSAGE("Invalid flag combination", flagsNum != 6);
 		if (existing) {
 			switch(flagsNum) {
-				case 4: // B_CREATE_FILE
+				case 4: // B_ERASE_FILE
 				case 5: // B_CREATE_FILE + B_ERASE_FILE
-					return accessMode == B_READ_ONLY ? B_NOT_ALLOWED : B_OK;
+					return accessMode == B_READ_ONLY ? B_BAD_VALUE : B_OK;
 				case 3: // B_CREATE_FILE + B_FAIL_IF_EXISTS
 				case 7: // B_CREATE_FILE + B_FAIL_IF_EXISTS + B_ERASE_FILE
 					return B_FILE_EXISTS;
@@ -188,6 +191,8 @@ public:
 		for (int access = 0; access < 3; access++) {
 			for (int flags = 0; flags < 8; flags++) {
 				if(flags == 6) continue;
+				// A preceding B_CREATE_FILE case may have created it.
+				CPPUNIT_ASSERT(unlink(nonExistingFilename) == 0 || errno == ENOENT);
 				BFile file(nonExistingFilename, _ConstructFlags(kAccessModes[access], flags));
 				CPPUNIT_ASSERT_EQUAL(_ConstructReturn(kAccessModes[access], flags, false), file.InitCheck());
 			}
@@ -222,6 +227,8 @@ public:
 		for (int access = 0; access < 3; access++) {
 			for (int flags = 0; flags < 8; flags++) {
 				if(flags == 6) continue;
+				// A preceding B_CREATE_FILE case may have created it.
+				CPPUNIT_ASSERT(unlink(nonExistingFilename) == 0 || errno == ENOENT);
 				BFile file(&ref, _ConstructFlags(kAccessModes[access], flags));
 				CPPUNIT_ASSERT_EQUAL(_ConstructReturn(kAccessModes[access], flags, false), file.InitCheck());
 			}
@@ -252,6 +259,8 @@ public:
 		for (int access = 0; access < 3; access++) {
 			for (int flags = 0; flags < 8; flags++) {
 				if(flags == 6) continue;
+				// A preceding B_CREATE_FILE case may have created it.
+				CPPUNIT_ASSERT(unlink(nonExistingFilename) == 0 || errno == ENOENT);
 				BFile file(&entry, _ConstructFlags(kAccessModes[access], flags));
 				CPPUNIT_ASSERT_EQUAL(_ConstructReturn(kAccessModes[access], flags, false), file.InitCheck());
 			}
@@ -288,6 +297,8 @@ public:
 		for (int access = 0; access < 3; access++) {
 			for (int flags = 0; flags < 8; flags++) {
 				if(flags == 6) continue;
+				// A preceding B_CREATE_FILE case may have created it.
+				CPPUNIT_ASSERT(unlink(nonExistingFilename) == 0 || errno == ENOENT);
 				BFile file(&dir, path.Leaf(), _ConstructFlags(kAccessModes[access], flags));
 				CPPUNIT_ASSERT_EQUAL(_ConstructReturn(kAccessModes[access], flags, false), file.InitCheck());
 			}
@@ -317,6 +328,8 @@ public:
 		for (int access = 0; access < 3; access++) {
 			for (int flags = 0; flags < 8; flags++) {
 				if(flags == 6) continue;
+				// A preceding B_CREATE_FILE case may have created it.
+				CPPUNIT_ASSERT(unlink(nonExistingFilename) == 0 || errno == ENOENT);
 				BFile file;
 				CPPUNIT_ASSERT_EQUAL(_ConstructReturn(kAccessModes[access], flags, false),
 					file.SetTo(nonExistingFilename, _ConstructFlags(kAccessModes[access], flags)));
@@ -353,6 +366,8 @@ public:
 		for (int access = 0; access < 3; access++) {
 			for (int flags = 0; flags < 8; flags++) {
 				if(flags == 6) continue;
+				// A preceding B_CREATE_FILE case may have created it.
+				CPPUNIT_ASSERT(unlink(nonExistingFilename) == 0 || errno == ENOENT);
 				BFile file;
 				CPPUNIT_ASSERT_EQUAL(_ConstructReturn(kAccessModes[access], flags, false),
 					file.SetTo(&ref, _ConstructFlags(kAccessModes[access], flags)));
@@ -385,6 +400,8 @@ public:
 		for (int access = 0; access < 3; access++) {
 			for (int flags = 0; flags < 8; flags++) {
 				if(flags == 6) continue;
+				// A preceding B_CREATE_FILE case may have created it.
+				CPPUNIT_ASSERT(unlink(nonExistingFilename) == 0 || errno == ENOENT);
 				BFile file;
 				CPPUNIT_ASSERT_EQUAL(_ConstructReturn(kAccessModes[access], flags, false),
 					file.SetTo(&entry, _ConstructFlags(kAccessModes[access], flags)));
@@ -423,6 +440,8 @@ public:
 		for (int access = 0; access < 3; access++) {
 			for (int flags = 0; flags < 8; flags++) {
 				if(flags == 6) continue;
+				// A preceding B_CREATE_FILE case may have created it.
+				CPPUNIT_ASSERT(unlink(nonExistingFilename) == 0 || errno == ENOENT);
 				BFile file;
 				CPPUNIT_ASSERT_EQUAL(_ConstructReturn(kAccessModes[access], flags, false),
 					file.SetTo(&dir, path.Leaf(), _ConstructFlags(kAccessModes[access], flags)));

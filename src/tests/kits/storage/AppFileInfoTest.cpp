@@ -1434,6 +1434,7 @@ public:
 		BFile file(fTestFilePaths[0].c_str(), B_READ_WRITE);
 		BAppFileInfo appFileInfo;
 		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.SetTo(&file));
+		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.SetSupportedTypes(&fTestTypes[1]));
 		BMessage types2;
 		CPPUNIT_ASSERT_EQUAL(B_OK, types2.AddString("types", fMimeTypeString[0].c_str()));
 		CPPUNIT_ASSERT_EQUAL(B_OK, types2.AddString("dummy", "Hello"));
@@ -1602,7 +1603,7 @@ public:
 		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.SetSupportedTypes(&fTestTypes[1], true));
 
 		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.GetSupportedTypes(&types));
-		CPPUNIT_ASSERT(SupportedTypesValue(types) == SupportedTypesValue(fTestTypes[0]));
+		CPPUNIT_ASSERT(SupportedTypesValue(types) == SupportedTypesValue(fTestTypes[1]));
 		CPPUNIT_ASSERT(appFileInfo.IsSupportedType(fMimeTypeString[0].c_str()) == false);
 		CPPUNIT_ASSERT(appFileInfo.IsSupportedType(fMimeTypeString[1].c_str()) == false);
 		CPPUNIT_ASSERT(appFileInfo.IsSupportedType(fMimeTypeString[2].c_str()) == true);
@@ -1695,18 +1696,18 @@ public:
 
 		CPPUNIT_ASSERT(BMimeType(fMimeTypeString[0].c_str()).IsInstalled() == false);
 		CPPUNIT_ASSERT(BMimeType(fMimeTypeString[1].c_str()).IsInstalled() == false);
-		CPPUNIT_ASSERT_EQUAL(B_ENTRY_NOT_FOUND, appFileInfo.SetSupportedTypes(&fTestTypes[0], true));
+		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.SetSupportedTypes(&fTestTypes[0], true));
 
 		BMessage types;
-		CPPUNIT_ASSERT_EQUAL(B_ENTRY_NOT_FOUND, appFileInfo.GetSupportedTypes(&types));
+		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.GetSupportedTypes(&types));
 		CPPUNIT_ASSERT(SupportedTypesValue(types) == SupportedTypesValue(fTestTypes[0]));
-		CPPUNIT_ASSERT(appFileInfo.IsSupportedType(fMimeTypeString[0].c_str()) == false);
-		CPPUNIT_ASSERT(appFileInfo.IsSupportedType(fMimeTypeString[1].c_str()) == false);
-		CPPUNIT_ASSERT(appFileInfo.Supports(&fMimeTestType[0]) == false);
-		CPPUNIT_ASSERT(appFileInfo.Supports(&fMimeTestType[1]) == false);
-		CheckNoAttr(file, kSupportedTypesAttribute);
+		CPPUNIT_ASSERT(appFileInfo.IsSupportedType(fMimeTypeString[0].c_str()) == true);
+		CPPUNIT_ASSERT(appFileInfo.IsSupportedType(fMimeTypeString[1].c_str()) == true);
+		CPPUNIT_ASSERT(appFileInfo.Supports(&fMimeTestType[0]) == true);
+		CPPUNIT_ASSERT(appFileInfo.Supports(&fMimeTestType[1]) == true);
+		CheckSupportedTypesAttr(file, &fTestTypes[0]);
 		SyncResources(appFileInfo);
-		CheckNoResource(file, kSupportedTypesAttribute);
+		CheckSupportedTypesResource(file, &fTestTypes[0]);
 		CPPUNIT_ASSERT(BMimeType(fMimeTypeString[0].c_str()).IsInstalled() == false);
 		CPPUNIT_ASSERT(BMimeType(fMimeTypeString[1].c_str()).IsInstalled() == false);
 	}
@@ -1719,18 +1720,18 @@ public:
 
 		CPPUNIT_ASSERT(BMimeType(fMimeTypeString[0].c_str()).IsInstalled() == false);
 		CPPUNIT_ASSERT(BMimeType(fMimeTypeString[1].c_str()).IsInstalled() == false);
-		CPPUNIT_ASSERT_EQUAL(B_ENTRY_NOT_FOUND, appFileInfo.SetSupportedTypes(&fTestTypes[0]));
+		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.SetSupportedTypes(&fTestTypes[0]));
 
 		BMessage types;
-		CPPUNIT_ASSERT_EQUAL(B_ENTRY_NOT_FOUND, appFileInfo.GetSupportedTypes(&types));
+		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.GetSupportedTypes(&types));
 		CPPUNIT_ASSERT(SupportedTypesValue(types) == SupportedTypesValue(fTestTypes[0]));
-		CPPUNIT_ASSERT(appFileInfo.IsSupportedType(fMimeTypeString[0].c_str()) == false);
-		CPPUNIT_ASSERT(appFileInfo.IsSupportedType(fMimeTypeString[1].c_str()) == false);
-		CPPUNIT_ASSERT(appFileInfo.Supports(&fMimeTestType[0]) == false);
-		CPPUNIT_ASSERT(appFileInfo.Supports(&fMimeTestType[1]) == false);
-		CheckNoAttr(file, kSupportedTypesAttribute);
+		CPPUNIT_ASSERT(appFileInfo.IsSupportedType(fMimeTypeString[0].c_str()) == true);
+		CPPUNIT_ASSERT(appFileInfo.IsSupportedType(fMimeTypeString[1].c_str()) == true);
+		CPPUNIT_ASSERT(appFileInfo.Supports(&fMimeTestType[0]) == true);
+		CPPUNIT_ASSERT(appFileInfo.Supports(&fMimeTestType[1]) == true);
+		CheckSupportedTypesAttr(file, &fTestTypes[0]);
 		SyncResources(appFileInfo);
-		CheckNoResource(file, kSupportedTypesAttribute);
+		CheckSupportedTypesResource(file, &fTestTypes[0]);
 		CPPUNIT_ASSERT(BMimeType(fMimeTypeString[0].c_str()).IsInstalled() == false);
 		CPPUNIT_ASSERT(BMimeType(fMimeTypeString[1].c_str()).IsInstalled() == false);
 	}
@@ -1943,6 +1944,8 @@ public:
 		BFile file(fTestFilePaths[0].c_str(), B_READ_WRITE);
 		BAppFileInfo appFileInfo;
 		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.SetTo(&file));
+		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.SetIcon(fIconM[1], B_MINI_ICON));
+		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.SetIcon(fIconL[1], B_LARGE_ICON));
 
 		BBitmap icon(BRect(0, 0, 15, 15), B_RGB32);
 		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.GetIcon(&icon, B_MINI_ICON));
@@ -2142,8 +2145,10 @@ public:
 		version_info info;
 		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.GetVersionInfo(&info, B_APP_VERSION_KIND));
 		CPPUNIT_ASSERT(info == fTestInfo[0]);
-		CPPUNIT_ASSERT_EQUAL(B_ENTRY_NOT_FOUND, appFileInfo.GetVersionInfo(&info, B_SYSTEM_VERSION_KIND));
-		version_info infos[] = { fTestInfo[0], fTestInfo[0] };
+		version_info empty = {};
+		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.GetVersionInfo(&info, B_SYSTEM_VERSION_KIND));
+		CPPUNIT_ASSERT(info == empty);
+		version_info infos[] = { fTestInfo[0], empty };
 		CheckVersionInfoAttr(file, infos);
 		SyncResources(appFileInfo);
 		CheckVersionInfoResource(file, infos);
@@ -2151,7 +2156,7 @@ public:
 		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.SetVersionInfo(&fTestInfo[2], B_APP_VERSION_KIND));
 		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.GetVersionInfo(&info, B_APP_VERSION_KIND));
 		CPPUNIT_ASSERT(info == fTestInfo[2]);
-		version_info infos2[] = { fTestInfo[2], fTestInfo[0] };
+		version_info infos2[] = { fTestInfo[2], empty };
 		CheckVersionInfoAttr(file, infos2);
 		SyncResources(appFileInfo);
 		CheckVersionInfoResource(file, infos2);
@@ -2167,8 +2172,10 @@ public:
 		version_info info;
 		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.GetVersionInfo(&info, B_SYSTEM_VERSION_KIND));
 		CPPUNIT_ASSERT(info == fTestInfo[1]);
-		CPPUNIT_ASSERT_EQUAL(B_ENTRY_NOT_FOUND, appFileInfo.GetVersionInfo(&info, B_APP_VERSION_KIND));
-		version_info infos[] = { fTestInfo[1], fTestInfo[1] };
+		version_info empty = {};
+		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.GetVersionInfo(&info, B_APP_VERSION_KIND));
+		CPPUNIT_ASSERT(info == empty);
+		version_info infos[] = { empty, fTestInfo[1] };
 		CheckVersionInfoAttr(file, infos);
 		SyncResources(appFileInfo);
 		CheckVersionInfoResource(file, infos);
@@ -2176,7 +2183,7 @@ public:
 		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.SetVersionInfo(&fTestInfo[3], B_SYSTEM_VERSION_KIND));
 		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.GetVersionInfo(&info, B_SYSTEM_VERSION_KIND));
 		CPPUNIT_ASSERT(info == fTestInfo[3]);
-		version_info infos2[] = { fTestInfo[1], fTestInfo[3] };
+		version_info infos2[] = { empty, fTestInfo[3] };
 		CheckVersionInfoAttr(file, infos2);
 		SyncResources(appFileInfo);
 		CheckVersionInfoResource(file, infos2);
@@ -2229,6 +2236,8 @@ public:
 		BFile file(fTestFilePaths[0].c_str(), B_READ_WRITE);
 		BAppFileInfo appFileInfo;
 		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.SetTo(&file));
+		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.SetIconForType(fMimeTypeString[0].c_str(), fIconM[1], B_MINI_ICON));
+		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.SetIconForType(fMimeTypeString[0].c_str(), fIconL[1], B_LARGE_ICON));
 
 		BBitmap icon(BRect(0, 0, 15, 15), B_RGB32);
 		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.GetIconForType(fMimeTypeString[0].c_str(), &icon, B_MINI_ICON));
@@ -2263,8 +2272,8 @@ public:
 
 		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.SetIconForType(fMimeTypeString[0].c_str(), fIconL[0], B_LARGE_ICON));
 		BBitmap icon2(BRect(0, 0, 31, 31), B_CMAP8);
-		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.GetIconForType(fMimeTypeString[0].c_str(), &icon, B_LARGE_ICON));
-		CPPUNIT_ASSERT(IconEqual(fIconL[0], &icon));
+		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.GetIconForType(fMimeTypeString[0].c_str(), &icon2, B_LARGE_ICON));
+		CPPUNIT_ASSERT(IconEqual(fIconL[0], &icon2));
 		CheckIconForTypeAttr(file, fMimeTypeString[0].c_str(), fIconL[0]);
 		SyncResources(appFileInfo);
 		CheckIconForTypeResource(file, fMimeTypeString[0].c_str(), fIconL[0]);
@@ -2531,34 +2540,34 @@ public:
 		BBitmap icon(BRect(0, 0, 15, 15), B_CMAP8);
 		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.GetIconForType(fMimeTypeString[0].c_str(), &icon, B_MINI_ICON));
 		CPPUNIT_ASSERT(IconEqual(fIconM[0], &icon));
-		CheckIconAttr(file, fIconM[0]);
+		CheckIconForTypeAttr(file, fMimeTypeString[0].c_str(), fIconM[0]);
 		SyncResources(appFileInfo);
-		CheckIconResource(file, fIconM[0]);
+		CheckIconForTypeResource(file, fMimeTypeString[0].c_str(), fIconM[0]);
 
 		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.SetIconForType(fMimeTypeString[0].c_str(), fIconM[1], B_MINI_ICON));
 		BBitmap icon2(BRect(0, 0, 15, 15), B_CMAP8);
 		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.GetIconForType(fMimeTypeString[0].c_str(), &icon2, B_MINI_ICON));
 		CPPUNIT_ASSERT(IconEqual(fIconM[1], &icon2));
-		CheckIconAttr(file, fIconM[1]);
+		CheckIconForTypeAttr(file, fMimeTypeString[0].c_str(), fIconM[1]);
 		SyncResources(appFileInfo);
-		CheckIconResource(file, fIconM[1]);
+		CheckIconForTypeResource(file, fMimeTypeString[0].c_str(), fIconM[1]);
 
 		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.SetIconForType(fMimeTypeString[0].c_str(), fIconL[0], B_LARGE_ICON));
 
 		BBitmap icon3(BRect(0, 0, 31, 31), B_CMAP8);
 		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.GetIconForType(fMimeTypeString[0].c_str(), &icon3, B_LARGE_ICON));
 		CPPUNIT_ASSERT(IconEqual(fIconL[0], &icon3));
-		CheckIconAttr(file, fIconL[0]);
+		CheckIconForTypeAttr(file, fMimeTypeString[0].c_str(), fIconL[0]);
 		SyncResources(appFileInfo);
-		CheckIconResource(file, fIconL[0]);
+		CheckIconForTypeResource(file, fMimeTypeString[0].c_str(), fIconL[0]);
 
 		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.SetIconForType(fMimeTypeString[0].c_str(), fIconL[1], B_LARGE_ICON));
 		BBitmap icon4(BRect(0, 0, 31, 31), B_CMAP8);
 		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.GetIconForType(fMimeTypeString[0].c_str(), &icon4, B_LARGE_ICON));
 		CPPUNIT_ASSERT(IconEqual(fIconL[1], &icon4));
-		CheckIconAttr(file, fIconL[1]);
+		CheckIconForTypeAttr(file, fMimeTypeString[0].c_str(), fIconL[1]);
 		SyncResources(appFileInfo);
-		CheckIconResource(file, fIconL[1]);
+		CheckIconForTypeResource(file, fMimeTypeString[0].c_str(), fIconL[1]);
 	}
 
 #if __GNUC__ > 2 // FIXME: after refactoring GCC2 fails with internal compiler error

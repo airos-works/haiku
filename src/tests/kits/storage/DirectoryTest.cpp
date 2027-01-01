@@ -1088,7 +1088,8 @@ public:
 		BDirectory dir;
 		CPPUNIT_ASSERT_EQUAL(B_OK, dir.SetTo(existingDirname));
 		CPPUNIT_ASSERT_EQUAL(B_OK, dir.InitCheck());
-		CPPUNIT_ASSERT(dir.Contains(existingFilename) == true);
+		CPPUNIT_ASSERT(dir.Contains(existingSubDirname));
+		CPPUNIT_ASSERT(!dir.Contains(existingFilename));
 	}
 
 	void ExistingDir_ContainsNonExistingPath_ReturnsFalse()
@@ -1627,10 +1628,13 @@ public:
 		dirent* ents = (dirent*)buffer;
 		int count = 0;
 		int32 readCount;
-		while ((readCount = dir.GetNextDirents(ents, bufSize, 1)) == 1)
-			CPPUNIT_ASSERT(testSet.test(ents->d_name) == true);
-		CPPUNIT_ASSERT(testSet.testDone() == true);
-		CPPUNIT_ASSERT(count >= 2);
+		while ((readCount = dir.GetNextDirents(ents, bufSize, 1)) == 1) {
+			CPPUNIT_ASSERT(testSet.test(ents->d_name));
+			count++;
+		}
+		CPPUNIT_ASSERT_EQUAL(0, readCount);
+		CPPUNIT_ASSERT(testSet.testDone());
+		CPPUNIT_ASSERT_EQUAL(4, count);
 		rmdir(testDirname1);
 	}
 
@@ -1784,6 +1788,8 @@ public:
 	{
 		TestSet testSet;
 		const char* iterDir = _CreateMultifileDirStructure(testSet);
+		testSet.add(".");
+		testSet.add("..");
 
 		BDirectory dir(iterDir);
 		CPPUNIT_ASSERT_EQUAL(B_OK, dir.SetTo(iterDir));
@@ -1818,6 +1824,8 @@ public:
 	{
 		TestSet testSet;
 		const char* iterDir = _CreateMultifileDirStructure(testSet);
+		testSet.add(".");
+		testSet.add("..");
 
 		BDirectory dir(iterDir);
 		CPPUNIT_ASSERT_EQUAL(B_OK, dir.SetTo(iterDir));
@@ -2042,7 +2050,7 @@ public:
 		std::string entryName("file1");
 		BFile file;
 		CPPUNIT_ASSERT_EQUAL(B_OK, dir.CreateFile(entryName.c_str(), &file, false));
-		CPPUNIT_ASSERT_EQUAL(B_NO_INIT, file.InitCheck());
+		CPPUNIT_ASSERT_EQUAL(B_OK, file.InitCheck());
 		rmdir(testDirname1);
 #endif
 	}
@@ -2313,7 +2321,7 @@ public:
 	void NullEntryName_CreateDirectory_ReturnsBadValue()
 	{
 #ifndef TEST_R5
-		BDirectory dir(testDirname1);
+		BDirectory dir(existingDirname);
 		CPPUNIT_ASSERT_EQUAL(B_OK, dir.InitCheck());
 		BDirectory subdir;
 		CPPUNIT_ASSERT(
@@ -2326,7 +2334,7 @@ public:
 	void NullEntryName_CreateFile_ReturnsError()
 	{
 #ifndef TEST_R5
-		BDirectory dir(testDirname1);
+		BDirectory dir(existingDirname);
 		CPPUNIT_ASSERT_EQUAL(B_OK, dir.InitCheck());
 		// R5: unlike CreateDirectory/SymLink() CreateFile() returns
 		//	   B_ENTRY_NOT_FOUND
@@ -2340,7 +2348,7 @@ public:
 	void NullArgs_CreateSymLink_ReturnsBadValue()
 	{
 #ifndef TEST_R5
-		BDirectory dir(testDirname1);
+		BDirectory dir(existingDirname);
 		CPPUNIT_ASSERT_EQUAL(B_OK, dir.InitCheck());
 		BSymLink link;
 		CPPUNIT_ASSERT(

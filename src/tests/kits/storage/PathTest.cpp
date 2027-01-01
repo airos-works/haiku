@@ -711,7 +711,7 @@ public:
 	{
 		BPath path;
 		CPPUNIT_ASSERT_EQUAL(B_OK, path.SetTo("/boot/home"));
-		CPPUNIT_ASSERT_EQUAL(B_OK, path.SetTo(path.Path(), "home/Desktop"));
+		CPPUNIT_ASSERT_EQUAL(B_OK, path.SetTo(path.Path(), "Desktop"));
 		CPPUNIT_ASSERT(std::string ("/boot/home/Desktop") == path.Path());
 	}
 

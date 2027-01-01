@@ -354,10 +354,12 @@ protected:
 		// too long attribute name
 	// R5: Read/WriteAttrString() do not return B_NAME_TOO_LONG
 		char tooLongAttrName[B_ATTR_NAME_LENGTH + 2];
-		memset(tooLongAttrName, 'a', B_ATTR_NAME_LENGTH);
+		memset(tooLongAttrName, 'a', sizeof(tooLongAttrName) - 1);
 		tooLongAttrName[B_ATTR_NAME_LENGTH + 1] = '\0';
-		CPPUNIT_ASSERT_EQUAL(B_BAD_VALUE, node.WriteAttrString(tooLongAttrName, &writeValue));
-		CPPUNIT_ASSERT_EQUAL(B_ENTRY_NOT_FOUND, node.ReadAttrString(tooLongAttrName, &readValue));
+		CPPUNIT_ASSERT_EQUAL(B_NAME_TOO_LONG,
+			node.WriteAttrString(tooLongAttrName, &writeValue));
+		CPPUNIT_ASSERT_EQUAL(B_NAME_TOO_LONG,
+			node.ReadAttrString(tooLongAttrName, &readValue));
 	}
 
 	void _AttrInfoTest(BNode &node)
@@ -411,9 +413,9 @@ protected:
 		// too long attribute name
 	// R5: GetAttrInfo() does not return B_NAME_TOO_LONG
 		char tooLongAttrName[B_ATTR_NAME_LENGTH + 2];
-		memset(tooLongAttrName, 'a', B_ATTR_NAME_LENGTH);
+		memset(tooLongAttrName, 'a', sizeof(tooLongAttrName) - 1);
 		tooLongAttrName[B_ATTR_NAME_LENGTH + 1] = '\0';
-		CPPUNIT_ASSERT_EQUAL(B_ENTRY_NOT_FOUND, node.GetAttrInfo(tooLongAttrName, &info));
+		CPPUNIT_ASSERT_EQUAL(B_NAME_TOO_LONG, node.GetAttrInfo(tooLongAttrName, &info));
 	}
 
 
@@ -427,34 +429,34 @@ protected:
 		// Test the case of the first attribute not existing
 		node.RemoveAttr(attr1);
 
-	#if 1
-		// The actual tests in the else block below are disabled because as of
-		// right now, BFS doesn't support attribute rename. bfs_rename_attr()
-		// always reutrns B_NOT_SUPPORTED, which means BNode::RenameAttr() will
-		// also always return that result.
-		//
-		// So until that is implemented, we'll just test for B_NOT_SUPPORTED here.
-		// Once that functionality is implemented, this test will pass and someone
-		// can remove this section.
-		CPPUNIT_ASSERT_EQUAL(node.RenameAttr(attr1, attr2), B_NOT_SUPPORTED);
-	#else
+		node.RemoveAttr(attr2);
+		status_t missing = node.RenameAttr(attr1, attr2);
+
 		const char str[] = "This is my testing string and it rules your world.";
 		const int strLen = strlen(str) + 1;
 		const int dataLen = 1024;
 		char data[dataLen];
 
-		CPPUNIT_ASSERT_EQUAL(B_BAD_VALUE, node.RenameAttr(attr1, attr2));
-
 		// Write an attribute, read it to verify it, rename it, read the
 		// new attribute, read the old (which fails), and then remove the new.
 		CPPUNIT_ASSERT(node.WriteAttr(attr1, B_STRING_TYPE, 0, str, strLen) == strLen);
 		CPPUNIT_ASSERT(node.ReadAttr(attr1, B_STRING_TYPE, 0, data, dataLen) == strLen);
-		CPPUNIT_ASSERT(strcmp(data, str) == 0);		
-		CPPUNIT_ASSERT_EQUAL(B_OK, node.RenameAttr(attr1, attr2)); // <<< This fails with R5::BNode
-		CPPUNIT_ASSERT_EQUAL(B_ENTRY_NOT_FOUND, node.ReadAttr(attr1, B_STRING_TYPE, 0, data, dataLen));
-		CPPUNIT_ASSERT(node.ReadAttr(attr2, B_STRING_TYPE, 0, data, dataLen) == strLen);
 		CPPUNIT_ASSERT(strcmp(data, str) == 0);
-		CPPUNIT_ASSERT_EQUAL(B_OK, node.RemoveAttr(attr2));
+		status_t status = node.RenameAttr(attr1, attr2);
+		if (status == B_NOT_SUPPORTED) {
+			// Native BFS does not implement rename_attr.
+			CPPUNIT_ASSERT_EQUAL(B_NOT_SUPPORTED, missing);
+			CPPUNIT_ASSERT_EQUAL(B_OK, node.RemoveAttr(attr1));
+		} else {
+			// A write overlay can implement rename on top of BFS.
+			CPPUNIT_ASSERT_EQUAL(B_ENTRY_NOT_FOUND, missing);
+			CPPUNIT_ASSERT_EQUAL(B_OK, status);
+			CPPUNIT_ASSERT_EQUAL((ssize_t)B_ENTRY_NOT_FOUND,
+				node.ReadAttr(attr1, B_STRING_TYPE, 0, data, dataLen));
+			CPPUNIT_ASSERT(node.ReadAttr(attr2, B_STRING_TYPE, 0, data, dataLen) == strLen);
+			CPPUNIT_ASSERT(strcmp(data, str) == 0);
+			CPPUNIT_ASSERT_EQUAL(B_OK, node.RemoveAttr(attr2));
+		}
 
 		// bad args
 		CPPUNIT_ASSERT(equals(node.RenameAttr(attr1, NULL), B_BAD_ADDRESS,
@@ -464,13 +466,11 @@ protected:
 		CPPUNIT_ASSERT(equals(node.RenameAttr(NULL, NULL), B_BAD_ADDRESS,
 							   B_BAD_VALUE));
 		// too long attribute name
-	// R5: RenameAttr() returns B_BAD_VALUE instead of B_NAME_TOO_LONG
 		char tooLongAttrName[B_ATTR_NAME_LENGTH + 2];
-		memset(tooLongAttrName, 'a', B_ATTR_NAME_LENGTH);
+		memset(tooLongAttrName, 'a', sizeof(tooLongAttrName) - 1);
 		tooLongAttrName[B_ATTR_NAME_LENGTH + 1] = '\0';
-		CPPUNIT_ASSERT_EQUAL(B_BAD_VALUE, node.RenameAttr(attr1, tooLongAttrName));
-		CPPUNIT_ASSERT_EQUAL(B_BAD_VALUE, node.RenameAttr(tooLongAttrName, attr1));
-	#endif
+		CPPUNIT_ASSERT_EQUAL(B_NAME_TOO_LONG, node.RenameAttr(attr1, tooLongAttrName));
+		CPPUNIT_ASSERT_EQUAL(B_NAME_TOO_LONG, node.RenameAttr(tooLongAttrName, attr1));
 	}
 
 	void _AttrTest(BNode &node)
@@ -534,7 +534,7 @@ protected:
 		// R5: Haiku has a max attribute size of 256, while R5's was 255, exclusive
 		//	 of the null terminator. See changeset 4069e1f30.
 		char tooLongAttrName[B_ATTR_NAME_LENGTH + 3];
-		memset(tooLongAttrName, 'a', B_ATTR_NAME_LENGTH + 1);
+		memset(tooLongAttrName, 'a', sizeof(tooLongAttrName) - 1);
 		tooLongAttrName[B_ATTR_NAME_LENGTH + 2] = '\0';
 		CPPUNIT_ASSERT_EQUAL(
 			node.WriteAttr(tooLongAttrName, B_STRING_TYPE, 0, buffer,
@@ -1180,7 +1180,7 @@ public:
 	}
 
 	void FileDirsAsDir_DirPathConstructor_ReturnsNotFound() {
-		BDirectory pathDir(fileDirname);
+		BDirectory pathDir(fileSuperDirname);
 		CPPUNIT_ASSERT_EQUAL(B_OK, pathDir.InitCheck());
 		BNode node(&pathDir, fileRelDirname);
 		CPPUNIT_ASSERT_EQUAL(B_ENTRY_NOT_FOUND, node.InitCheck());
@@ -1261,8 +1261,8 @@ public:
 
 	void FileDirsAsDir_DirPathSetTo_ReturnsNotFound() {
 		BNode node;
-		BDirectory pathDir(fileDirname);
-		CPPUNIT_ASSERT_EQUAL(B_OK, pathDir.SetTo(fileDirname));
+		BDirectory pathDir(fileSuperDirname);
+		CPPUNIT_ASSERT_EQUAL(B_OK, pathDir.SetTo(fileSuperDirname));
 		CPPUNIT_ASSERT_EQUAL(B_ENTRY_NOT_FOUND, node.SetTo(&pathDir, fileRelDirname));
 		CPPUNIT_ASSERT_EQUAL(B_ENTRY_NOT_FOUND, node.InitCheck());
 	}

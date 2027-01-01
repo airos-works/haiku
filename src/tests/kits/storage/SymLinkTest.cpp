@@ -705,8 +705,8 @@ public:
 		BSymLink link;
 		char buffer[B_PATH_NAME_LENGTH + 1];
 		CPPUNIT_ASSERT_EQUAL(B_OK, link.SetTo(badLinkname));
-		CPPUNIT_ASSERT(link.ReadLink(buffer, sizeof(buffer)) == (ssize_t)strlen(nonExistingFilename));
-		CPPUNIT_ASSERT(strcmp(buffer, nonExistingFilename) == 0);
+		CPPUNIT_ASSERT(link.ReadLink(buffer, sizeof(buffer)) == (ssize_t)strlen(nonExistingDirname));
+		CPPUNIT_ASSERT(strcmp(buffer, nonExistingDirname) == 0);
 	}
 
 	void NonExistingLink_ReadLink_ReturnsError()

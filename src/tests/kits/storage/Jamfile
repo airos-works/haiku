@@ -34,6 +34,10 @@ UnitTestLib libstoragetest.so
 	local rsrcs = ppc.rsrc x86.rsrc ;
 	UnitTestResources $(execs:D=$(sourceDir)) : $(destDir) : isExec ;
 	UnitTestResources $(rsrcs:D=$(sourceDir)) : $(destDir) ;
+
+	# Include the fixtures when building just the Storage Kit suite.
+	local grist = [ FGrist tests unittests resources $(destDir) ] ;
+	Depends libstoragetest.so : $(execs:G=$(grist)) $(rsrcs:G=$(grist)) ;
 }
 
 SubInclude HAIKU_TOP src tests kits storage disk_device ;

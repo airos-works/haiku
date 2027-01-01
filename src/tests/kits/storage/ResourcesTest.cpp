@@ -1215,6 +1215,7 @@ public:
 		int32 resourceCount = sizeof(resourceInfos) / sizeof(ResourceInfo*);
 		AddResources(resources, resourceInfos, resourceCount);
 
+		CPPUNIT_ASSERT_EQUAL(B_OK, resources.Sync());
 		BFile file1(testFile1, B_READ_ONLY);
 		BFile file2(x86ResFile, B_READ_ONLY);
 		CompareFiles(file1, file2);
@@ -1237,6 +1238,8 @@ public:
 		BResources resources2;
 		CPPUNIT_ASSERT_EQUAL(B_OK, resources2.SetTo(&file2, true));
 
+		CPPUNIT_ASSERT_EQUAL(B_OK, resources.Sync());
+		CPPUNIT_ASSERT_EQUAL(B_OK, resources2.Sync());
 		BFile file1(testFile1, B_READ_ONLY);
 		BFile resFile2(testFile2, B_READ_ONLY);
 		CompareFiles(file1, resFile2);
@@ -1262,6 +1265,8 @@ public:
 		BResources resources2;
 		CPPUNIT_ASSERT_EQUAL(B_OK, resources2.SetTo(&file2, true));
 
+		CPPUNIT_ASSERT_EQUAL(B_OK, resources.Sync());
+		CPPUNIT_ASSERT_EQUAL(B_OK, resources2.Sync());
 		BFile file1(testFile1, B_READ_ONLY);
 		BFile resFile2(testFile2, B_READ_ONLY);
 		CompareFiles(file1, resFile2);
@@ -1367,6 +1372,7 @@ public:
 
 	void InvalidArguments_Modify_ReturnsError()
 	{
+		execCommand(std::string("cp ") + x86ResFile + " " + testFile1);
 		BFile file(testFile1, B_READ_WRITE);
 		CPPUNIT_ASSERT_EQUAL(B_OK, file.InitCheck());
 		BResources resources;

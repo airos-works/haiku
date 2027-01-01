@@ -432,8 +432,10 @@ public:
 		_ScannerTestHelper("-1e25 ('ABCD')", 4, t5);
 		_ScannerTestHelper("-1E+25 ('ABCD')", 4, t5);
 		_ScannerTestHelper("-1e+25 ('ABCD')", 4, t5);
-		_ScannerTestHelper("-1E-25 ('ABCD')", 4, t5);
-		_ScannerTestHelper("-1e-25 ('ABCD')", 4, t5);
+		Token* negativeExponent[] = {_F(-1e-25), _T(LeftParen), _S("ABCD"), _T(RightParen)};
+		TokenArrayDeleter cleanup(negativeExponent, sizeof(negativeExponent));
+		_ScannerTestHelper("-1E-25 ('ABCD')", 4, negativeExponent);
+		_ScannerTestHelper("-1e-25 ('ABCD')", 4, negativeExponent);
 		Token* t6[] = {_F(-0.1e-25), _T(LeftParen), _S("ABCD"), _T(RightParen)};
 		TokenArrayDeleter d6(t6, sizeof(t6));
 		_ScannerTestHelper("-.1E-25 ('ABCD')", 4, t6);
@@ -562,7 +564,7 @@ public:
 		_ParserTestHelper("0.8 [0:3] (\"ab\\A\" & 'abc')", NULL);
 		_ParserTestHelper("0.8 [0:3] (\"ab'\" & 'abc')", NULL);
 		_ParserTestHelper("0.8 [0:3] (\"ab\\\\\" & 'abc')", NULL);
-		_ParserTestHelper("0.8 [-5:-3] (\"abc\" & 'abc')", NULL);
+		_ParserTestHelper("0.8 [-5:-3] (\"abc\" & 'abc')", "negative pattern offset");
 		_ParserTestHelper("1.0 ('ABCD')", NULL);
 		_ParserTestHelper(".2 ('ABCD')", NULL);
 		_ParserTestHelper("0. ('ABCD')", NULL);
@@ -914,7 +916,7 @@ public:
 
 	void RockOnly_Sniffer_ReturnsExpected()
 	{
-		const std::string data("	 rock&");
+		const std::string data("         rock&");
 		const bool expected[] = {
 			false, false, false, false, false,
 			true, false, true, true, false, false, true,
@@ -927,7 +929,7 @@ public:
 
 	void RockThenRoll_Sniffer_ReturnsExpected()
 	{
-		const std::string data("	rock&roll");
+		const std::string data("    rock&roll");
 		const bool expected[] = {
 			false, false, false, false, false,
 			true, true, true, true, false, true, false,
@@ -940,7 +942,7 @@ public:
 
 	void RollThenRockPadded_Sniffer_ReturnsExpected()
 	{
-		const std::string data("	 roll&rock");
+		const std::string data("     roll&rock");
 		const bool expected[] = {
 			false, false, false, false, false,
 			false, true, true, true, false, true, false,
@@ -953,7 +955,7 @@ public:
 
 	void RollThenRock_Sniffer_ReturnsExpected()
 	{
-		const std::string data("	roll&rock");
+		const std::string data("    roll&rock");
 		const bool expected[] = {
 			false, false, false, false, false,
 			true, true, true, true, false, true, true,
@@ -966,7 +968,7 @@ public:
 
 	void UpperCaseRockRoll_Sniffer_ReturnsExpected()
 	{
-		const std::string data("	ROCK&ROLL");
+		const std::string data("    ROCK&ROLL");
 		const bool expected[] = {
 			false, false, false, false, false,
 			false, false, false, false, false, false, false,
@@ -979,7 +981,7 @@ public:
 
 	void MixedCaseRockRoll_Sniffer_ReturnsExpected()
 	{
-		const std::string data("	rOlL&RoCk");
+		const std::string data("    rOlL&RoCk");
 		const bool expected[] = {
 			false, false, false, false, false,
 			false, false, false, false, false, false, false,

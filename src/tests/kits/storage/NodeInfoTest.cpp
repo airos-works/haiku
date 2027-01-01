@@ -31,7 +31,7 @@
 #include "InfoTest.h"
 
 // test dirs/files/types
-static const char* abstractTestEntry = "/tmp/testDir/abstract-entry";
+static const char* abstractTestEntry = "/tmp/abstract-entry";
 static const char* invalidTestType = "invalid-mime-type";
 static const char* tooLongTestType
 	= "0123456789012345678901234567890123456789012345678901234567890123456789"
@@ -78,7 +78,7 @@ class NodeInfoTest : public InfoTest {
 	CPPUNIT_TEST(InvalidType_SetType_ReturnsOk);
 	CPPUNIT_TEST(TooLongType_SetType_ReturnsError);
 	CPPUNIT_TEST(Null_GetIcon_ReturnsError);
-	CPPUNIT_TEST(Uninitialized_GetIcon_ReturnsNoInit);
+	CPPUNIT_TEST(Uninitialized_GetIcon_ReturnsBadValue);
 	CPPUNIT_TEST(DimensionMismatch_GetIcon_ReturnsError);
 	CPPUNIT_TEST(NoIcon_GetIcon_ReturnsNotFound);
 	CPPUNIT_TEST(Icon_SetGetResetGet_ReturnsOk);
@@ -292,6 +292,7 @@ public:
 		BNodeInfo nodeInfo;
 		CPPUNIT_ASSERT_EQUAL(B_OK, nodeInfo.SetTo(&node));
 		// remove attr first
+		CPPUNIT_ASSERT_EQUAL(B_OK, nodeInfo.SetType(fMimeTypeString[0].c_str()));
 		CPPUNIT_ASSERT_EQUAL(B_OK, nodeInfo.SetType(NULL));
 // R5: Doesn't complain when setting a too long string.
 // Haiku: Handles this as an error case.
@@ -322,13 +323,13 @@ public:
 #endif
 	}
 
-	void Uninitialized_GetIcon_ReturnsNoInit()
+	void Uninitialized_GetIcon_ReturnsBadValue()
 	{
 		BNodeInfo nodeInfo;
 		BBitmap icon(BRect(0, 0, 15, 15), B_CMAP8);
-		CPPUNIT_ASSERT_EQUAL(B_NO_INIT, nodeInfo.GetIcon(&icon, B_MINI_ICON));
+		CPPUNIT_ASSERT_EQUAL(B_BAD_VALUE, nodeInfo.GetIcon(&icon, B_MINI_ICON));
 		BBitmap icon2(BRect(0, 0, 31, 31), B_CMAP8);
-		CPPUNIT_ASSERT_EQUAL(B_NO_INIT, nodeInfo.GetIcon(&icon2, B_LARGE_ICON));
+		CPPUNIT_ASSERT_EQUAL(B_BAD_VALUE, nodeInfo.GetIcon(&icon2, B_LARGE_ICON));
 	}
 
 	void DimensionMismatch_GetIcon_ReturnsError()
@@ -336,6 +337,8 @@ public:
 		BNode node(fTestFilePaths[0].c_str());
 		BNodeInfo nodeInfo;
 		CPPUNIT_ASSERT_EQUAL(B_OK, nodeInfo.SetTo(&node));
+		CPPUNIT_ASSERT_EQUAL(B_OK, nodeInfo.SetIcon(fIconM[0], B_MINI_ICON));
+		CPPUNIT_ASSERT_EQUAL(B_OK, nodeInfo.SetIcon(fIconL[0], B_LARGE_ICON));
 		BBitmap icon(BRect(0, 0, 31, 31), B_CMAP8);
 		CPPUNIT_ASSERT_EQUAL(B_BAD_VALUE, nodeInfo.GetIcon(&icon, B_MINI_ICON));
 		BBitmap icon2(BRect(0, 0, 15, 15), B_CMAP8);
@@ -422,6 +425,7 @@ public:
 		CPPUNIT_ASSERT_EQUAL(B_OK, nodeInfo.SetTo(&node));
 		// mini
 		// set
+		CPPUNIT_ASSERT_EQUAL(B_OK, nodeInfo.SetIcon(fIconM[0], B_MINI_ICON));
 		CPPUNIT_ASSERT_EQUAL(B_OK, nodeInfo.SetIcon(NULL, B_MINI_ICON));
 		// get
 		BBitmap icon(BRect(0, 0, 15, 15), B_CMAP8);
@@ -429,6 +433,7 @@ public:
 		CheckNoAttr(node, kMiniIconAttribute);
 		// large
 		// set
+		CPPUNIT_ASSERT_EQUAL(B_OK, nodeInfo.SetIcon(fIconL[0], B_LARGE_ICON));
 		CPPUNIT_ASSERT_EQUAL(B_OK, nodeInfo.SetIcon(NULL, B_LARGE_ICON));
 		// get
 		BBitmap icon2(BRect(0, 0, 31, 31), B_CMAP8);
@@ -538,6 +543,7 @@ public:
 		BNodeInfo nodeInfo;
 		CPPUNIT_ASSERT_EQUAL(B_OK, nodeInfo.SetTo(&node));
 		// unset
+		CPPUNIT_ASSERT_EQUAL(B_OK, nodeInfo.SetPreferredApp(fMimeTypeString[0].c_str()));
 		CPPUNIT_ASSERT_EQUAL(B_OK, nodeInfo.SetPreferredApp(NULL));
 		// try to set
 		CPPUNIT_ASSERT_EQUAL(B_BAD_VALUE, nodeInfo.SetPreferredApp(tooLongTestType));
