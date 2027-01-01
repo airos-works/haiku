@@ -3286,11 +3286,9 @@ EHCI::UnlinkQueueHead(ehci_qh *queueHead, ehci_qh **freeListHead)
 	if (nextHead)
 		nextHead->prev_log = queueHead->prev_log;
 
-	// A controller may still hold this head after its predecessor is updated.
-	// Keep periodic traversal in the periodic list until the head is retired.
-	if ((queueHead->endpoint_caps & (EHCI_QH_CAPS_ISM_MASK
-			<< EHCI_QH_CAPS_ISM_SHIFT)) == 0)
-		queueHead->next_phy = fAsyncQueueHead->this_phy;
+	// The controller may already be walking the removed head. Leave its
+	// hardware link intact until retirement, or that walk can skip the
+	// following queue and lose an in-flight transfer on async advance.
 	memory_full_barrier();
 	queueHead->prev_log = NULL;
 
