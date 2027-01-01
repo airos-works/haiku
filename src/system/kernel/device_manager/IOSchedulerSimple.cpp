@@ -49,8 +49,28 @@ struct IOSchedulerSimple::RequestOwner
 										|| !completed_requests.IsEmpty()
 										|| !operations.IsEmpty(); }
 
+			bool				HasWork();
 			void				Dump() const override;
 };
+
+
+bool
+IOSchedulerSimple::RequestOwner::HasWork()
+{
+	if (!operations.IsEmpty())
+		return true;
+
+	// _RequestDone() moves completed_requests back to requests. Some
+	// of those may still be entirely in flight, with no work to add.
+	for (IORequestList::Iterator it = requests.GetIterator();
+			IORequest* request = it.Next();) {
+		if (request->RemainingBytes() != 0 && request->Status() > B_OK
+			&& !request->IsPartialTransfer()) {
+			return true;
+		}
+	}
+	return false;
+}
 
 
 void
@@ -362,6 +382,9 @@ IOSchedulerSimple::ScheduleRequest(IORequest* request)
 		request);
 
 	fNewRequestCondition.NotifyAll();
+	// The scheduler may be waiting for a slow read with free slots left.
+	if (fPendingOperations != 0 && !fUnusedOperations.IsEmpty())
+		fFinishedOperationCondition.NotifyAll();
 
 	return B_OK;
 }
@@ -1019,6 +1042,7 @@ IOSchedulerSimple::_Scheduler()
 
 	off_t lastOffset = 0;
 	Stall stall;
+	off_t refillBudget = 0;
 
 	RequestOwner* owner = NULL;
 	off_t quantum = 0;
@@ -1035,7 +1059,8 @@ IOSchedulerSimple::_Scheduler()
 		IOOperationList removedOperations;
 		int32 operationCount = 0;
 		bool resourcesAvailable = true;
-		off_t iterationBandwidth = fIterationBandwidth;
+		const bool refilling = fPendingOperations != 0;
+		off_t iterationBandwidth = refilling ? refillBudget : fIterationBandwidth;
 
 		if (owner == NULL) {
 			// Go on where the last iteration stopped: with the owner behind
@@ -1144,7 +1169,7 @@ IOSchedulerSimple::_Scheduler()
 				ownersWithoutWork = 0;
 			} else if (++ownersWithoutWork >= activeOwnerCount) {
 				// once around the owners, and nobody had anything to add
-				if (operationCount == 0 && !requestsAborted) {
+				if (operationCount == 0 && !requestsAborted && !refilling) {
 					panic("IOSchedulerSimple: no requests for any of the %"
 						B_PRId32 " active owners (owner %p, thread %" B_PRId32
 						")", activeOwnerCount, owner, owner->thread);
@@ -1186,11 +1211,11 @@ IOSchedulerSimple::_Scheduler()
 
 		if (requestsAborted) {
 			_FinishAbortedRequests();
-			if (operations.IsEmpty())
+			if (operations.IsEmpty() && !refilling)
 				continue;
 		}
 
-		if (operations.IsEmpty()) {
+		if (operations.IsEmpty() && !refilling) {
 			// Nothing could be started, and nothing is in flight that would
 			// free anything: a state no later iteration gets out of by
 			// itself. Say so, and do not spin while it lasts.
@@ -1210,12 +1235,23 @@ IOSchedulerSimple::_Scheduler()
 			stall = Stall();
 		}
 
-		fPendingOperations = operationCount;
+		// An asynchronous disk can accept more work while reads are in
+		// flight. Charge refills against one extra iteration, including the
+		// minimum cost per command. Even a steady stream of tiny requests
+		// must then let the old batch drain. If the DMA buffers ran out
+		// without any progress, wait for completion instead of spinning.
+		if (!refilling)
+			refillBudget = fDMAResource != NULL ? fIterationBandwidth : 0;
+		else
+			refillBudget = operationCount != 0 ? iterationBandwidth : 0;
+
+		fPendingOperations += operationCount;
 
 		locker.Unlock();
 
 		// sort the operations
-		_SortOperations(operations, lastOffset);
+		if (!operations.IsEmpty())
+			_SortOperations(operations, lastOffset);
 
 		// execute the operations
 #ifdef TRACE_IO_SCHEDULER
@@ -1228,17 +1264,35 @@ IOSchedulerSimple::_Scheduler()
 			IOSchedulerRoster::Default()->Notify(IO_SCHEDULER_OPERATION_STARTED,
 				this, operation->Parent(), operation);
 
+			// _CheckAndBlockWrites() checks new partial writes against
+			// whole writes in this iteration. Never carry a write over to
+			// another iteration, even in its read-modify-write phase.
+			if (operation->Parent()->IsWrite())
+				refillBudget = 0;
+
 			fIOCallback(fIOCallbackData, operation);
 
 			_Finisher();
 		}
 
-		// wait for all operations to finish
+		// Wait until the batch has drained or another request can start.
 		while (!fTerminating) {
 			locker.Lock();
 
 			if (fPendingOperations == 0)
 				break;
+
+			bool queued = false;
+			if (refillBudget >= (off_t)fBlockSize
+				&& !fUnusedOperations.IsEmpty()) {
+				RequestOwnerList::Iterator it = fActiveRequestOwners.GetIterator();
+				while (RequestOwner* candidate = it.Next()) {
+					if (candidate->HasWork()) {
+						queued = true;
+						break;
+					}
+				}
+			}
 
 			// Before waiting first check whether any finisher work has to be
 			// done.
@@ -1249,6 +1303,9 @@ IOSchedulerSimple::_Scheduler()
 				_Finisher();
 				continue;
 			}
+
+			if (queued)
+				break;
 
 			// wait for finished operations
 			ConditionVariableEntry entry;

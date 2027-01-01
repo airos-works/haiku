@@ -25,6 +25,8 @@ SimpleTest dma_translate_test :
 	: [ TargetLibsupc++ ]
 ;
 
+KernelAddon io_scheduler_refill_test : io_scheduler_refill_test.cpp ;
+
 KernelAddon <test_driver>dma_resource_test :
 	dma_resource_test.cpp
 ;
