@@ -206,6 +206,7 @@ private:
 
 Painter::Painter()
 	:
+	fDrawingAlphaMask(false),
 	fSubpixelPrecise(false),
 	fValidClipping(false),
 	fAttached(false),
@@ -2510,7 +2511,7 @@ Painter::_RasterizePath(VertexSource& path) const
 		fRasterizer.add_path(path);
 		agg::render_scanlines(fRasterizer, *fMaskedUnpackedScanline,
 			fRenderer);
-	} else if (subpixel_antialiasing_active()) {
+	} else if (!fDrawingAlphaMask && subpixel_antialiasing_active()) {
 		fSubpixRasterizer.reset();
 		fSubpixRasterizer.add_path(path);
 		agg::render_scanlines(fSubpixRasterizer,

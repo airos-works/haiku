@@ -224,6 +224,7 @@ public:
 	virtual	BRect			CopyRect(BRect rect, int32 xOffset,
 								int32 yOffset) const;
 
+			void			SetDrawingAlphaMask(bool enabled);
 			void			SetRendererOffset(int32 offsetX, int32 offsetY);
 
 private:

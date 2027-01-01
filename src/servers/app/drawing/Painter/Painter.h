@@ -66,6 +66,8 @@ public:
 	inline	float				DeviceScale() const
 									{ return fDeviceScale; }
 
+			void				SetDrawingAlphaMask(bool enabled)
+									{ fDrawingAlphaMask = enabled; }
 			void				SetDrawState(const DrawState* data,
 									int32 xOffset = 0,
 									int32 yOffset = 0);
@@ -412,6 +414,7 @@ private:
 
 private:
 	// for internal coordinate rounding/transformation
+			bool				fDrawingAlphaMask : 1;
 			bool				fSubpixelPrecise : 1;
 			bool				fValidClipping : 1;
 			bool				fAttached : 1;

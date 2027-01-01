@@ -562,10 +562,16 @@ ShapeAlphaMask::Create(AlphaMask* previousMask, const shape_data& shape,
 void
 ShapeAlphaMask::DrawVectors(Canvas* canvas)
 {
-	canvas->GetDrawingEngine()->DrawShape(fBounds,
+	// A cached shape mask holds one coverage value per pixel. Rendering
+	// it for a panel's color stripes would make the same clip depend on
+	// the display scale and subpixel settings when it was first used.
+	DrawingEngine* engine = canvas->GetDrawingEngine();
+	engine->SetDrawingAlphaMask(true);
+	engine->DrawShape(fBounds,
 		fShape->opCount, fShape->opList,
 		fShape->ptCount, fShape->ptList,
 		true, BPoint(0, 0), 1.0);
+	engine->SetDrawingAlphaMask(false);
 }
 
 

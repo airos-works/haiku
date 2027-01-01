@@ -2267,6 +2267,13 @@ DrawingEngine::CopyRect(BRect src, int32 xOffset, int32 yOffset) const
 
 
 void
+DrawingEngine::SetDrawingAlphaMask(bool enabled)
+{
+	fPainter->SetDrawingAlphaMask(enabled);
+}
+
+
+void
 DrawingEngine::SetRendererOffset(int32 offsetX, int32 offsetY)
 {
 	fPainter->SetRendererOffset(offsetX, offsetY);

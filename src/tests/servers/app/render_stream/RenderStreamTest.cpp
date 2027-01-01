@@ -18,8 +18,10 @@
 	  another scale than 100 % BScreen::ReadBitmap() returns the drawing buffer
 	  instead: there it only finds something with compositing.
 
-	The checksums depend on the order in which the scales are used after the
-	app_server was started. Use the same order for both runs.
+	To check cached shape clips, write 300 checksums per scale at 150, 125
+	and 100 percent. Restart app_server and compare at 100, 150 and 125
+	percent, each with its own reference. Run with subpixel antialiasing
+	enabled so that the first run at 100 percent uses it for drawing.
 
 	Needs a running app_server and a screen of at least 800x600, not much more.
 	Every wait has a deadline.
