@@ -150,19 +150,6 @@ do_chop(char *fname)
 		return;
 	}
 
-	// also, don't chop up if chunk files are already present
-	{
-		char buf[256];
-		
-		strcpy(buf, fname);
-		strcat(buf, "00");
-		
-		if (stat(buf, &e) >= 0) {
-			fprintf(stderr, "'%s' already exists - aborting\n", buf);
-			return;
-		}
-	}
-
 	// finally! chop up the file
 	fd = open(fname, O_RDONLY);
 	if (fd < 0)
@@ -180,7 +167,7 @@ chop_file(int fdin, char *fname, off_t fsize)
 	const off_t chunk_size = KBytesPerChunk * 1024;  // max bytes written to any output file
 
 	bool open_next_file = true;  // when to open a new output file
-	char fnameN[256];            // name of the current output file (file01, file02, etc.)
+	char fnameN[B_PATH_NAME_LENGTH];            // name of the current output file (file01, file02, etc.)
 	int  index = 0;              // used to generate the next output file name
 	int  fdout = -1;             // output file descriptor
 
@@ -209,12 +196,16 @@ chop_file(int fdin, char *fname, off_t fsize)
 
 		if (open_next_file) {
 			// start a new output file
-			sprintf(fnameN,  "%s%02d", fname, index++);
+			if (snprintf(fnameN, sizeof(fnameN), "%s%02d", fname, index++)
+				>= (int)sizeof(fnameN)) {
+				fprintf(stderr, "Chunk name too long\n");
+				exit(1);
+			}
 
-			fdout = open(fnameN, O_WRONLY|O_CREAT);
+			fdout = open(fnameN, O_WRONLY | O_CREAT | O_EXCL, 0666);
 			if (fdout < 0) {
 				fprintf(stderr, "unable to create chunk file '%s': %s\n", fnameN, strerror(errno));
-				return;
+				exit(1);
 			}
 			curr_written = 0;
 			open_next_file = false;
