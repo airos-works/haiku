@@ -544,7 +544,7 @@ Inode::Inode(Volume* volume, ino_t id)
 
 	if (IsContainer())
 		fTree = new(std::nothrow) BPlusTree(this);
-	if (NeedsFileCache()) {
+	if (NeedsFileCache() && !_CanDeferFileCache()) {
 		SetFileCache(file_cache_create(fVolume->ID(), ID(), Size()));
 		SetMap(file_map_create(volume->ID(), ID(), Size()));
 	}
@@ -644,9 +644,47 @@ Inode::InitCheck(bool checkNode) const
 		}
 	}
 
-	if (NeedsFileCache() && (fCache == NULL || fMap == NULL))
+	if (NeedsFileCache() && !_CanDeferFileCache()
+		&& (fCache == NULL || fMap == NULL))
 		return B_NO_MEMORY;
 
+	return B_OK;
+}
+
+
+bool
+Inode::_CanDeferFileCache() const
+{
+	// A layer such as write_overlay needs the underlying cache before
+	// publishing the vnode. Attributes and long links have no open hook.
+	return IsFile() && fVolume->FSVolume()->sub_volume == NULL;
+}
+
+
+status_t
+Inode::EnsureFileCache()
+{
+	if (FileCache() != NULL || !IsFile())
+		return B_OK;
+
+	// Serialize the first open with other opens and changes of size. Create
+	// the map first: creating the cache installs it on the vnode, so there
+	// must be no further allocation that can fail after that.
+	WriteLocker locker(fLock);
+	if (FileCache() != NULL)
+		return B_OK;
+
+	void* map = file_map_create(fVolume->ID(), ID(), Size());
+	if (map == NULL)
+		return B_NO_MEMORY;
+	void* cache = file_cache_create(fVolume->ID(), ID(), Size());
+	if (cache == NULL) {
+		file_map_delete(map);
+		return B_NO_MEMORY;
+	}
+
+	fMap = map;
+	__atomic_store_n(&fCache, cache, __ATOMIC_RELEASE);
 	return B_OK;
 }
 
@@ -3121,8 +3159,11 @@ Inode::Free(Transaction& transaction)
 status_t
 Inode::Sync()
 {
-	if (FileCache())
-		return file_cache_sync(FileCache());
+	void* cache = FileCache();
+	if (cache != NULL)
+		return file_cache_sync(cache);
+	if (IsFile())
+		return B_OK;	// never opened, no dirty data
 
 	// We may also want to flush the attribute's data stream to
 	// disk here... (do we?)
@@ -3790,6 +3831,10 @@ Inode::Create(Transaction& transaction, Inode* parent, const char* name,
 			// we want to open the file, so we should have the rights to do so
 			if (inode->CheckPermissions(open_mode_to_access(openMode)) != B_OK)
 				return B_NOT_ALLOWED;
+
+			status = inode->EnsureFileCache();
+			if (status != B_OK)
+				return status;
 
 			if ((openMode & O_TRUNC) != 0) {
 				// truncate the existing file

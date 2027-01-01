@@ -230,7 +230,9 @@ public:
 			bool				InLastModifiedIndex() const;
 
 			// file cache
-			void*				FileCache() const { return fCache; }
+			status_t			EnsureFileCache();
+			void*				FileCache() const
+									{ return __atomic_load_n(&fCache, __ATOMIC_ACQUIRE); }
 			void				SetFileCache(void* cache) { fCache = cache; }
 			void*				Map() const { return fMap; }
 			void				SetMap(void* map) { fMap = map; }
@@ -321,6 +323,8 @@ private:
 									block_run& run) const;
 
 private:
+			bool				_CanDeferFileCache() const;
+
 	static	const int64			kNotFilling = INT64_MAX;
 
 			rw_lock				fLock;

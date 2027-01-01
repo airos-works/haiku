@@ -958,6 +958,13 @@ bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 	if (volume->IsReadOnly())
 		return B_READ_ONLY_DEVICE;
 
+	// A change of size by path can precede the first open.
+	if ((mask & B_STAT_SIZE) != 0) {
+		status_t status = inode->EnsureFileCache();
+		if (status != B_OK)
+			return status;
+	}
+
 	// TODO: we should definitely check a bit more if the new stats are
 	//	valid - or even better, the VFS should check this before calling us
 
@@ -1544,6 +1551,10 @@ bfs_open(fs_volume* _volume, fs_vnode* _node, int openMode, void** _cookie)
 	status_t status = inode->CheckPermissions(open_mode_to_access(openMode));
 	if (status != B_OK)
 		RETURN_ERROR(status);
+
+	status = inode->EnsureFileCache();
+	if (status != B_OK)
+		return status;
 
 	file_cookie* cookie = new(std::nothrow) file_cookie;
 	if (cookie == NULL)

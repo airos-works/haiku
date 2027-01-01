@@ -38,6 +38,8 @@ SimpleTest bfs_image_sync_test :
 	: be
 ;
 
+SimpleTest bfs_first_open_test : bfs_first_open_test.cpp ;
+
 SimpleTest bfs_file_map_end_test :
 	bfs_file_map_end_test.cpp
 ;
