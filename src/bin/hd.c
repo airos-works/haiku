@@ -21,11 +21,11 @@
 #include <sys/stat.h>
 
 
-void  display   (uint32, uint8 *);
+void  display   (uint32, uint8 *, size_t);
 void  do_hd     (char *);
 void  dump_file (FILE *);
-char *hexbytes  (uint8 *);
-char *printable (uint8 *);
+char *hexbytes  (uint8 *, size_t);
+char *printable (uint8 *, size_t);
 void  usage     (void);
 
 
@@ -124,41 +124,45 @@ dump_file(FILE *fp)
 	uint8  data[16];
 	
 	while ((got = fread(data, 1, 16, fp)) == 16) {
-		display(offset, data);
+		display(offset, data, got);
 		offset += 16;
 	}
 	
 	if (got > 0) {
-		memset(data+got, ' ', 16-got);
-		display(offset, data);
+		display(offset, data, got);
 	}
 }
 
 
 void
-display(uint32 offset, uint8 *data)
+display(uint32 offset, uint8 *data, size_t size)
 {
 	printf("%08" B_PRIx32 " ", offset);
-	printf("  %s ", hexbytes(data));
-	printf("%16s ", printable(data));
+	printf("  %s ", hexbytes(data, size));
+	printf("%16s ", printable(data, size));
 	
 	putchar('\n');
 }
 
 
 char *
-hexbytes(uint8 *s)
+hexbytes(uint8 *s, size_t size)
 {
 	static char buf[64];
 	char *p = buf;
 	uint8 c;
-	int   i;
+	size_t i;
 	int   n = 0;
 	
 	for (i = 0; i < 16; ++i) {
-		c = *s++;
-		*p++ = "0123456789abcdef"[c/16];
-		*p++ = "0123456789abcdef"[c%16];
+		if (i < size) {
+			c = s[i];
+			*p++ = "0123456789abcdef"[c / 16];
+			*p++ = "0123456789abcdef"[c % 16];
+		} else {
+			*p++ = ' ';
+			*p++ = ' ';
+		}
 		
 		if (++n == BytesBetweenSpace) {
 			*p++ = ' ';
@@ -176,18 +180,11 @@ hexbytes(uint8 *s)
 
 
 char *
-printable (uint8 *s)
+printable (uint8 *s, size_t size)
 {
-	static char buf[16];
-	char *p = buf;
-	uint8 c;
-	int   i = 16;
-	
-	while (i--) {
-		c = *s++;
-		*p++ = (isgraph(c) ? c : '.');
-	}
-	*p = 0;
-	
+	static char buf[17];
+	for (size_t i = 0; i < 16; i++)
+		buf[i] = i < size ? (isgraph(s[i]) ? s[i] : '.') : ' ';
+	buf[16] = 0;
 	return buf;
 }
