@@ -27,6 +27,9 @@ KernelAddon pcnet :
 	: libfreebsd_network.a freebsd_mii.a
 	;
 
+# pcn_devs covers both PCnet PCI IDs also probed by le.
+SetDriverPciIds pcnet ;
+
 ObjectHdrs [ FGristFiles nsphy$(SUFOBJ) nsphyter$(SUFOBJ) ]
 	: [ FDirName $(HAIKU_COMMON_PLATFORM_OBJECT_DIR) libs compat freebsd_network ] ;
 Includes [ FGristFiles nsphy.c nsphyter.c ] : <src!libs!compat!freebsd_network>miidevs.h ;

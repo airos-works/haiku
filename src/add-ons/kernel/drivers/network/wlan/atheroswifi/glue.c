@@ -13,6 +13,18 @@
 #include <net80211/ieee80211_var.h>
 
 #include <dev/ath/if_athvar.h>
+#include <dev/ath/ath_hal/ah_devid.h>
+#include <driver_pci_ids.h>
+
+
+// Leave the chip and revision checks to ath_hal_probe(). The AR5212
+// probe also accepts two 3Com vendor IDs.
+static const struct driver_pci_id kAthVendors[] = {
+	{ ATHEROS_VENDOR_ID, DRIVER_PCI_ID_ANY },
+	{ ATHEROS_3COM_VENDOR_ID, DRIVER_PCI_ID_ANY },
+	{ ATHEROS_3COM2_VENDOR_ID, DRIVER_PCI_ID_ANY }
+};
+DRIVER_PCI_IDS(ath, "U16:vendor;U16:device", kAthVendors, nitems(kAthVendors));
 
 
 HAIKU_FBSD_WLAN_DRIVER_GLUE(atheroswifi, if_ath_pci, pci)

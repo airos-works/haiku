@@ -26,6 +26,8 @@ KernelAddon dec21xxx :
 	: libfreebsd_network.a freebsd_mii.a
 	;
 
+SetDriverPciIds dec21xxx ;
+
 ObjectHdrs [ FGristFiles dcphy$(SUFOBJ)	pnphy$(SUFOBJ) if_de$(SUFOBJ)
 		acphy$(SUFOBJ) amphy$(SUFOBJ) ]
 	: [ FDirName $(HAIKU_COMMON_PLATFORM_OBJECT_DIR) libs compat freebsd_network ] ;

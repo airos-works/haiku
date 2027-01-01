@@ -191,6 +191,8 @@ KernelMergeObject atheroswifi_hal.o :
 	dfs_null.c
 	;
 
+SetDriverPciIds atheroswifi ;
+
 SEARCH_SOURCE += [ FDirName $(SUBDIR) dev ath ath_rate sample ] ;
 
 KernelMergeObject atheroswifi_rate.o :

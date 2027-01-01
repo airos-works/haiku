@@ -4665,6 +4665,17 @@ tulip_initring(
 #define	PCI_CBMA	PCIR_BAR(1)	/* Configuration Base Memory Address */
 #define	PCI_CFDA	0x40	/* Configuration Driver Area */
 
+#ifdef __HAIKU__
+/* The other half of dec21xxx, dc, already lists the 21142/21143. */
+static const struct driver_pci_id tulip_pci_ids[] = {
+    { DEC_VENDORID, CHIPID_21040 },
+    { DEC_VENDORID, CHIPID_21041 },
+    { DEC_VENDORID, CHIPID_21140 }
+};
+MODULE_PNP_INFO("U16:vendor;U16:device", pci, de, tulip_pci_ids,
+    nitems(tulip_pci_ids));
+#endif
+
 static int
 tulip_pci_probe(device_t dev)
 {
