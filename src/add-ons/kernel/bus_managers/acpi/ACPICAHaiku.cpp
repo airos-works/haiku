@@ -120,6 +120,7 @@
 #include <unistd.h>
 
 #include <OS.h>
+#include <interrupts.h>
 
 #ifdef _KERNEL_MODE
 #	include <KernelExport.h>
@@ -1345,10 +1346,12 @@ AcpiOsAcquireMutex(ACPI_MUTEX handle, UINT16 timeout)
 	ACPI_STATUS result = AE_OK;
 	DEBUG_FUNCTION_VF("mutex: %p; timeout: %u", handle, timeout);
 
-	if (timeout == ACPI_WAIT_FOREVER) {
-		result = (mutex_lock(handle) == B_OK) ? AE_OK : AE_BAD_PARAMETER;
-	} else if (timeout == ACPI_DO_NOT_WAIT) {
+	// ACPICA also takes mutexes during the final transition to S3.
+	// With interrupts disabled we cannot sleep waiting for another CPU.
+	if (timeout == ACPI_DO_NOT_WAIT || !are_interrupts_enabled()) {
 		result = (mutex_trylock(handle) == B_OK) ? AE_OK : AE_TIME;
+	} else if (timeout == ACPI_WAIT_FOREVER) {
+		result = (mutex_lock(handle) == B_OK) ? AE_OK : AE_BAD_PARAMETER;
 	} else {
 		switch (mutex_lock_with_timeout(handle, B_RELATIVE_TIMEOUT,
 			(bigtime_t)timeout * 1000)) {
