@@ -2772,7 +2772,17 @@ static status_t
 overlay_lookup(fs_volume *volume, fs_vnode *vnode, const char *name, ino_t *id)
 {
 	TRACE("lookup: \"%s\"\n", name);
-	return ((OverlayInode *)vnode->private_node)->Lookup(name, id);
+	OverlayInode *node = (OverlayInode *)vnode->private_node;
+	// attribute_overlay asks for the parent of a file to find its attribute
+	// directory. Only the lower file system knows that parent on the medium.
+	if (strcmp(name, "..") == 0 && !node->IsVirtual() && !node->IsDirectory()) {
+		fs_vnode *superVnode = node->SuperVnode();
+		if (superVnode->ops->lookup == NULL)
+			return B_UNSUPPORTED;
+		return superVnode->ops->lookup(volume->super_volume, superVnode, name, id);
+	}
+
+	return node->Lookup(name, id);
 }
 
 
