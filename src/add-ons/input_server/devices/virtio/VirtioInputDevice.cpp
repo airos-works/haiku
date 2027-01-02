@@ -6,6 +6,7 @@
 
 #include "VirtioInputDevice.h"
 
+#include <InterruptAndWait.h>
 #include <virtio_input_driver.h>
 #include <virtio_defs.h>
 
@@ -306,7 +307,7 @@ VirtioInputHandler::Start()
 		if (fWatcherThread < B_OK)
 			return fWatcherThread;
 
-		fRun = true;
+		atomic_set(&fRun, true);
 		resume_thread(fWatcherThread);
 	}
 	return B_OK;
@@ -316,15 +317,9 @@ VirtioInputHandler::Start()
 status_t
 VirtioInputHandler::Stop()
 {
-	// TODO: Use condition variable to sync access? suspend_thread
-	// avoids a race condition so it doesn't exit before wait_for_thread
-
 	if (fWatcherThread >= B_OK) {
-		// ioctl(fDeviceFd.Get(), virtioInputCancelIO, NULL, 0);
-		suspend_thread(fWatcherThread);
-		fRun = false;
-		status_t res;
-		wait_for_thread(fWatcherThread, &res);
+		atomic_set(&fRun, false);
+		BPrivate::InterruptAndWaitForThread(fWatcherThread);
 		fWatcherThread = B_ERROR;
 	}
 	return B_OK;
@@ -343,7 +338,7 @@ VirtioInputHandler::Watcher(void *arg)
 {
 	VirtioInputHandler &handler = *((VirtioInputHandler*)arg);
 	handler.Reset();
-	while (handler.fRun) {
+	while (atomic_get(&handler.fRun)) {
 		VirtioInputPacket pkt;
 		status_t res = ioctl(handler.fDeviceFd.Get(), virtioInputRead, &pkt,
 			sizeof(pkt));

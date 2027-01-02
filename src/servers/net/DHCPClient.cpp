@@ -11,6 +11,7 @@
 
 #include "DHCPClient.h"
 
+#include <InterruptAndWait.h>
 #include <Message.h>
 #include <MessageRunner.h>
 #include <NetworkDevice.h>
@@ -602,11 +603,8 @@ DHCPClient::~DHCPClient()
 	thread_id thread = fNegotiateThread;
 	if (thread != -1) {
 		fNegotiateThread = -1;
-		suspend_thread(thread);
-		resume_thread(thread);
-
 		UnlockLooper();
-		wait_for_thread(thread, NULL);
+		BPrivate::InterruptAndWaitForThread(thread);
 		LockLooper();
 	}
 
@@ -976,6 +974,8 @@ DHCPClient::_StateTransition(int socket, dhcp_state& state)
 		ssize_t bytesReceived = recvfrom(socket, buffer, sizeof(buffer),
 			0, (struct sockaddr*)&from, &fromLength);
 		LockLooper();
+		if (fNegotiateThread == -1)
+			return B_CANCELED;
 
 		if (bytesReceived < 0 && errno == B_TIMED_OUT) {
 			// depending on the state, we'll just try again

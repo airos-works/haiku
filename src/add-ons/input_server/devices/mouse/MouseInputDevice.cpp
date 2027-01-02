@@ -15,6 +15,7 @@
 
 #include "MouseInputDevice.h"
 
+#include <InterruptAndWait.h>
 #include <errno.h>
 #include <new>
 #include <stdio.h>
@@ -117,7 +118,7 @@ private:
 			bool				fDeviceRemapsButtons;
 
 			thread_id			fThread;
-	volatile bool				fActive;
+			int32				fActive;
 	volatile bool				fUpdateSettings;
 
 			bool				fIsTouchpad;
@@ -168,7 +169,7 @@ MouseDevice::~MouseDevice()
 	CALLED();
 	TRACE("delete\n");
 
-	if (fActive)
+	if (atomic_get(&fActive))
 		Stop();
 
 	free(fDeviceRef.name);
@@ -194,7 +195,7 @@ MouseDevice::Start()
 	if (fThread < 0)
 		status = fThread;
 	else {
-		fActive = true;
+		atomic_set(&fActive, true);
 		status = resume_thread(fThread);
 	}
 
@@ -216,19 +217,15 @@ MouseDevice::Stop()
 {
 	CALLED();
 
-	fActive = false;
+	atomic_set(&fActive, false);
 		// this will stop the thread as soon as it reads the next packet
 
 	close(fDevice);
 	fDevice = -1;
 
 	if (fThread >= 0) {
-		// unblock the thread, which might wait on a semaphore.
-		suspend_thread(fThread);
-		resume_thread(fThread);
-
-		status_t dummy;
-		wait_for_thread(fThread, &dummy);
+		BPrivate::InterruptAndWaitForThread(fThread);
+		fThread = -1;
 	}
 }
 
@@ -397,7 +394,7 @@ MouseDevice::_ControlThread()
 	bool touching = false;
 	bool touchpadButtonDown = false;
 
-	while (fActive) {
+	while (atomic_get(&fActive)) {
 		mouse_movement movements;
 		pointer_movement pointer;
 		bool touchpadReport = false;
@@ -593,7 +590,7 @@ MouseDevice::_ControlThreadCleanup()
 	// NOTE: Only executed when the control thread detected an error
 	// and from within the control thread!
 
-	if (fActive) {
+	if (atomic_get(&fActive)) {
 		fThread = -1;
 		fTarget._RemoveDevice(fPath.String());
 	} else {

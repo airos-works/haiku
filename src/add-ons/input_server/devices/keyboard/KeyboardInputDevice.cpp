@@ -9,6 +9,7 @@
 
 #include "KeyboardInputDevice.h"
 
+#include <InterruptAndWait.h>
 #include <errno.h>
 #include <new>
 #include <stdio.h>
@@ -126,7 +127,7 @@ KeyboardDevice::~KeyboardDevice()
 	CALLED();
 	TRACE("delete\n");
 
-	if (fActive)
+	if (atomic_get(&fActive))
 		Stop();
 
 	free(fDeviceRef.name);
@@ -199,7 +200,7 @@ KeyboardDevice::Start()
 		fFD = errno;
 	}
 
-	fActive = true;
+	atomic_set(&fActive, true);
 	resume_thread(fLEDThread);
 	resume_thread(fThread);
 
@@ -213,7 +214,7 @@ KeyboardDevice::Stop()
 	CALLED();
 	TRACE("name: %s\n", fDeviceRef.name);
 
-	fActive = false;
+	atomic_set(&fActive, false);
 
 	// The LED thread may sit in KB_SET_LEDS for up to the USB control
 	// transfer timeout; let it finish before fFD goes away.
@@ -229,10 +230,8 @@ KeyboardDevice::Stop()
 	fFD = -1;
 
 	if (fThread >= 0) {
-		suspend_thread(fThread);
-		resume_thread(fThread);
-		status_t dummy;
-		wait_for_thread(fThread, &dummy);
+		BPrivate::InterruptAndWaitForThread(fThread);
+		fThread = -1;
 	}
 }
 
@@ -298,7 +297,7 @@ KeyboardDevice::_ControlThread()
 		}
 	}
 
-	while (fActive) {
+	while (atomic_get(&fActive)) {
 		status_t status = ioctl(fFD, KB_READ, &keyInfo, sizeof(keyInfo));
 		if (status < 0)
 			status = errno;
@@ -522,7 +521,7 @@ KeyboardDevice::_ControlThreadCleanup()
 	// NOTE: Only executed when the control thread detected an error
 	// and from within the control thread!
 
-	if (fActive) {
+	if (atomic_get(&fActive)) {
 		fThread = -1;
 		fOwner->_RemoveDevice(fPath);
 	} else {

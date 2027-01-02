@@ -9,6 +9,7 @@
  *   Google search "technic doc genius" , http://www.bebits.com/app/2152
  */
 
+#include <InterruptAndWait.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -66,7 +67,7 @@ struct tablet_device {
 
 	input_device_ref device_ref;
 	thread_id device_watcher;
-	bool active;
+	int32 active;
 	BSerialPort *serial;
 	EasyPenInputDevice *owner;
 };
@@ -169,7 +170,7 @@ EasyPenInputDevice::Start(const char *name, void *cookie)
 	char threadName[B_OS_NAME_LENGTH];
 	snprintf(threadName, B_OS_NAME_LENGTH, "%s watcher", name);
 
-	device->active = true;
+	atomic_set(&device->active, true);
 	device->device_watcher = spawn_thread(DeviceWatcher, threadName,
 		kTabletThreadPriority, device);
 
@@ -188,12 +189,10 @@ EasyPenInputDevice::Stop(const char *name, void *cookie)
 
 	LOG("%s(%s)\n", __PRETTY_FUNCTION__, name);
 
-	device->active = false;
+	atomic_set(&device->active, false);
 	if (device->device_watcher >= 0) {
-		suspend_thread(device->device_watcher);
-		resume_thread(device->device_watcher);
-		status_t dummy;
-		wait_for_thread(device->device_watcher, &dummy);
+		BPrivate::InterruptAndWaitForThread(device->device_watcher);
+		device->device_watcher = -1;
 	}
 
 	return B_OK;
@@ -231,10 +230,13 @@ EasyPenInputDevice::DeviceWatcher(void *arg)
 
 	dev->serial->Write(":@FRb", 5);
 
-	while (dev->active) {
+	while (atomic_get(&dev->active)) {
 		byte = 0;
-		while(!byte)
+		while (!byte) {
+			if (!atomic_get(&dev->active))
+				return B_OK;
 			dev->serial->Read(&byte, 1);
+		}
 		if (byte & 0x40 || !(byte & 0x80)) { // 7th bit on or 8th bit off
 			snooze(10000); // this is a realtime thread, and something is wrong...
 			continue;

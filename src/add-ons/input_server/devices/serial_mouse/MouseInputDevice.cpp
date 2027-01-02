@@ -30,6 +30,7 @@
 #include "kb_mouse_settings.h"
 #include "keyboard_mouse_driver.h"
 
+#include <InterruptAndWait.h>
 #include <stdlib.h>
 #include <unistd.h>
 
@@ -73,7 +74,7 @@ struct mouse_device {
 	SerialMouse* sm;
 	thread_id device_watcher;
 	mouse_settings settings;
-	bool active;
+	int32 active;
 };
 
 
@@ -186,7 +187,7 @@ MouseInputDevice::Start(const char* name, void* cookie)
 	// "Microsoft watcher" sounded even more akward than this...
 	snprintf(threadName, B_OS_NAME_LENGTH, "%s Mouse", name);
 
-	device->active = true;
+	atomic_set(&device->active, true);
 	device->device_watcher = spawn_thread(DeviceWatcher, threadName,
 										kMouseThreadPriority, device);
 
@@ -203,14 +204,10 @@ MouseInputDevice::Stop(const char* name, void* cookie)
 
 	LOG("%s(%s)\n", __PRETTY_FUNCTION__, name);
 
-	device->active = false;
-
-	if (device->device_watcher >= 0)
-	{
-		suspend_thread(device->device_watcher);
-		resume_thread(device->device_watcher);
-		status_t dummy;
-		wait_for_thread(device->device_watcher, &dummy);
+	atomic_set(&device->active, false);
+	if (device->device_watcher >= 0) {
+		BPrivate::InterruptAndWaitForThread(device->device_watcher);
+		device->device_watcher = -1;
 	}
 
 	return B_OK;
@@ -246,7 +243,7 @@ MouseInputDevice::DeviceWatcher(void* arg)
 
 	CALLED();
 
-	while (dev->active)
+	while (atomic_get(&dev->active))
 	{
 		memset(&movements, 0, sizeof(movements));
 		if (dev->sm->GetMouseEvent(&movements) != B_OK) {

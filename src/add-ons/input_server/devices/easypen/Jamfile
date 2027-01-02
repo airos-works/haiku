@@ -1,6 +1,6 @@
 SubDir HAIKU_TOP src add-ons input_server devices easypen ;
 
-UsePrivateHeaders input ;
+UsePrivateHeaders input shared ;
 
 Addon <input>easypen : 
 	EasyPenInputDevice.cpp 

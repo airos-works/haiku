@@ -78,7 +78,7 @@ private:
 			FileDescriptorCloser
 							fDeviceFd;
 			thread_id		fWatcherThread;
-			bool			fRun;
+			int32			fRun;
 };
 
 

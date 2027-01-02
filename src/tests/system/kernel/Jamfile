@@ -42,6 +42,7 @@ SimpleTest durable_write : durable_write.cpp ;
 
 SimpleTest illegal_instruction_test : illegal_instruction_test.cpp ;
 SimpleTest fork_thread_exit_test : fork_thread_exit_test.cpp ;
+SimpleTest interrupt_and_wait_test : interrupt_and_wait_test.cpp ;
 
 SimpleTest page_reuse_test : page_reuse_test.cpp ;
 

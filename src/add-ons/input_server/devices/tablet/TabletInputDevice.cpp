@@ -14,6 +14,7 @@
 
 #include "TabletInputDevice.h"
 
+#include <InterruptAndWait.h>
 #include <errno.h>
 #include <new>
 #include <stdio.h>
@@ -101,7 +102,7 @@ private:
 			mouse_settings		fSettings;
 
 			thread_id			fThread;
-	volatile bool				fActive;
+			int32				fActive;
 	volatile bool				fUpdateSettings;
 };
 
@@ -139,7 +140,7 @@ TabletDevice::~TabletDevice()
 	CALLED();
 	TRACE("delete\n");
 
-	if (fActive)
+	if (atomic_get(&fActive))
 		Stop();
 
 	free(fDeviceRef.name);
@@ -164,7 +165,7 @@ TabletDevice::Start()
 	if (fThread < 0)
 		status = fThread;
 	else {
-		fActive = true;
+		atomic_set(&fActive, true);
 		status = resume_thread(fThread);
 	}
 
@@ -186,19 +187,15 @@ TabletDevice::Stop()
 {
 	CALLED();
 
-	fActive = false;
+	atomic_set(&fActive, false);
 		// this will stop the thread as soon as it reads the next packet
 
 	close(fDevice);
 	fDevice = -1;
 
 	if (fThread >= 0) {
-		// unblock the thread, which might wait on a semaphore.
-		suspend_thread(fThread);
-		resume_thread(fThread);
-
-		status_t dummy;
-		wait_for_thread(fThread, &dummy);
+		BPrivate::InterruptAndWaitForThread(fThread);
+		fThread = -1;
 	}
 }
 
@@ -275,7 +272,7 @@ TabletDevice::_ControlThread()
 	float lastXPosition = 0;
 	float lastYPosition = 0;
 
-	while (fActive) {
+	while (atomic_get(&fActive)) {
 		touchscreen_movement sample = {};
 		tablet_movement& movements = sample.pointer;
 
@@ -427,7 +424,7 @@ TabletDevice::_ControlThreadCleanup()
 	// NOTE: Only executed when the control thread detected an error
 	// and from within the control thread!
 
-	if (fActive) {
+	if (atomic_get(&fActive)) {
 		fThread = -1;
 		fTarget._RemoveDevice(fPath.String());
 	} else {

@@ -60,7 +60,7 @@ private:
 			thread_id			fLEDThread;
 			sem_id				fLEDSem;
 			kb_settings			fSettings;
-	volatile bool				fActive;
+			int32				fActive;
 	volatile bool				fInputMethodStarted;
 			uint32				fModifiers;
 			uint32				fCommandKey;
