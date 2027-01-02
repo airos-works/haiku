@@ -17,3 +17,6 @@ SimpleTest translator_size_hint_test :
 
 	: be translation $(avifLibrary) [ TargetLibstdc++ ]
 ;
+
+SubDirHdrs [ FDirName $(HAIKU_TOP) src add-ons translators raw ] ;
+SimpleTest raw_preview_test : raw_preview_test.cpp : be translation ;

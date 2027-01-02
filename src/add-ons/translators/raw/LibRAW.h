@@ -68,6 +68,7 @@ public:
 
 			status_t			LoadAll();
 			status_t			Identify();
+			status_t			GetPreview(const void*& jpeg, size_t& size);
 			status_t			ReadImageAt(uint32 index, uint8*& outputBuffer,
 									size_t& bufferSize);
 

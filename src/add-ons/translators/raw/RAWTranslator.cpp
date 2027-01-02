@@ -8,6 +8,7 @@
 #include "ConfigView.h"
 #ifdef USES_LIBRAW
 #include "LibRAW.h"
+#include "RawPreview.h"
 #else
 #include "RAW.h"
 #endif
@@ -195,6 +196,77 @@ RAWTranslator::_ProgressMonitor(const char* message, float percentage,
 }
 
 
+#ifdef USES_LIBRAW
+/*!	Read just the camera's JPEG. Use a separate LibRaw instance so a missing
+	or damaged preview cannot affect processing the RAW image. Do not touch
+	the caller's output until the entire preview has passed the checks.
+*/
+static bool
+read_preview(BPositionIO& source, int32 hint, BMallocIO& bitmap,
+	image_data_info& full)
+{
+	LibRAW preview(source);
+	if (preview.Identify() != B_OK || preview.ImageAt(0, full) != B_OK
+		|| max_c(full.output_width, full.output_height) / 2 < (uint32)hint)
+		return false;
+
+	int32 orientation = preview_orientation(full.flip);
+	if (orientation == 0 || (orientation != 1
+			&& preview_matches(full.width, full.height, full.height, full.width)))
+		return false;
+
+	const void* jpeg;
+	size_t size;
+	if (preview.GetPreview(jpeg, size) != B_OK)
+		return false;
+
+	for (;;) {
+		BMemoryIO input(jpeg, size);
+		BMessage options;
+		options.AddInt32(B_TRANSLATOR_EXT_SIZE_HINT, hint);
+		options.AddInt32("exif:orientation", orientation);
+		if (BTranslatorRoster::Default()->Translate(&input, NULL, &options,
+				&bitmap, B_TRANSLATOR_BITMAP, B_JPEG_FORMAT) != B_OK
+			|| bitmap.BufferLength() < sizeof(TranslatorBitmap))
+			return false;
+
+		TranslatorBitmap header;
+		if (bitmap.ReadAtExactly(0, &header, sizeof(header)) != B_OK)
+			return false;
+		swap_data(B_UINT32_TYPE, &header, sizeof(header), B_SWAP_BENDIAN_TO_HOST);
+		if (header.magic != B_TRANSLATOR_BITMAP || header.colors != B_RGB32
+			|| header.rowBytes == 0 || header.rowBytes % 4 != 0
+			|| header.dataSize != bitmap.BufferLength() - sizeof(header)
+			|| header.dataSize % header.rowBytes != 0)
+			return false;
+
+		uint32 width = header.rowBytes / 4;
+		uint32 height = header.dataSize / header.rowBytes;
+		if (width == 0 || height == 0 || max_c(width, height) < (uint32)hint)
+			return false;
+		int32 originalWidth = options.GetInt32(B_TRANSLATOR_EXT_FULL_WIDTH,
+			width);
+		int32 originalHeight = options.GetInt32(B_TRANSLATOR_EXT_FULL_HEIGHT,
+			height);
+		if (preview_matches(originalWidth, originalHeight, full.output_width,
+				full.output_height)) {
+			const uint8* pixels = (const uint8*)bitmap.Buffer() + sizeof(header);
+			return !preview_has_border(pixels, width, height);
+		}
+
+		// Some cameras already store a portrait JPEG in portrait orientation.
+		// In that case applying the RAW rotation a second time swaps its axes.
+		if (orientation == 1 || !preview_matches(originalHeight, originalWidth,
+				full.output_width, full.output_height))
+			return false;
+		orientation = 1;
+		if (bitmap.SetSize(0) != B_OK || bitmap.Seek(0, SEEK_SET) != 0)
+			return false;
+	}
+}
+#endif
+
+
 status_t
 RAWTranslator::DerivedTranslate(BPositionIO* stream,
 	const translator_info* info, BMessage* settings,
@@ -238,8 +310,20 @@ RAWTranslator::DerivedTranslate(BPositionIO* stream,
 	size_t bufferSize;
 	status_t status;
 
+	const int32 sizeHint = BPrivate::translator_size_hint(settings);
 	try {
 #ifdef USES_LIBRAW
+		// Only use the camera's rendering for thumbnails.
+		if (!headerOnly && sizeHint > 0 && sizeHint <= 1024
+			&& settings->GetInt32(B_TRANSLATOR_EXT_DOCUMENT_INDEX, 1) == 1) {
+			BMallocIO bitmap;
+			image_data_info full;
+			if (read_preview(io, sizeHint, bitmap, full)) {
+				BPrivate::set_translator_full_size(settings, full.output_width,
+					full.output_height);
+				return target->WriteExactly(bitmap.Buffer(), bitmap.BufferLength());
+			}
+		}
 		if (!headerOnly)
 			raw.LoadAll();
 				// it can do without that, too
@@ -257,7 +341,6 @@ RAWTranslator::DerivedTranslate(BPositionIO* stream,
 				status = B_BAD_VALUE;
 		}
 
-		const int32 sizeHint = BPrivate::translator_size_hint(settings);
 		image_data_info full;
 		if (status == B_OK && sizeHint > 0
 			&& raw.ImageAt(imageIndex, full) == B_OK && full.is_raw

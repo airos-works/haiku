@@ -317,6 +317,22 @@ LibRAW::Identify()
 }
 
 
+/*!	The JPEG belongs to this LibRaw instance until it is recycled. */
+status_t
+LibRAW::GetPreview(const void*& jpeg, size_t& size)
+{
+	if (P1.raw_count != 1 || S.pixel_aspect != 1
+		|| fRaw->unpack_thumb() != LIBRAW_SUCCESS
+		|| T.tformat != LIBRAW_THUMBNAIL_JPEG || T.thumb == NULL
+		|| T.tlength < 4 || memcmp(T.thumb, "\xff\xd8\xff", 3) != 0)
+		return B_BAD_DATA;
+
+	jpeg = T.thumb;
+	size = T.tlength;
+	return B_OK;
+}
+
+
 status_t
 LibRAW::ReadImageAt(uint32 index, uint8*& outputBuffer, size_t& bufferSize)
 {
