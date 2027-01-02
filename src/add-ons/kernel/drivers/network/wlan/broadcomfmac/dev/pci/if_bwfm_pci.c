@@ -432,6 +432,12 @@ static const struct pci_matchid bwfm_pci_devices[] = {
 };
 
 #ifdef __HAIKU__
+#ifndef BWFM_SDIO
+#include <driver_pci_ids.h>
+DRIVER_PCI_IDS(bwfm, "U16:vendor;U16:device", bwfm_pci_devices,
+	nitems(bwfm_pci_devices));
+#endif
+
 static int
 bwfm_pci_probe(device_t dev)
 {

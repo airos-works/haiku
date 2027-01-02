@@ -22,11 +22,14 @@
 #include <boot_device.h>
 #include <boot/kernel_args.h>
 #include <driver_pci_ids.h>
+#include <driver_usb_ids.h>
+#include <driver_usb_probe.h>
 #include <elf.h>
 #include <find_directory_private.h>
 #include <fs/devfs.h>
 #include <fs/KPath.h>
 #include <fs/node_monitor.h>
+#include <kdevice_manager.h>
 #include <Notifications.h>
 #include <safemode.h>
 #include <syscalls.h>
@@ -289,10 +292,116 @@ static DriverTable* sDriverHash;
 //	#pragma mark - driver private
 
 
-/*!	Returns whether the driver at \a path is only for PCI devices that are not
-	there, so that there is no point in loading it. The driver's file tells
-	which devices it is for (see driver_pci_ids.h).
-	Whenever anything is unclear, this returns \c false.
+static const char*
+get_leaf(const char* path)
+{
+	const char* name = strrchr(path, '/');
+	if (name == NULL)
+		return path;
+
+	return name + 1;
+}
+
+
+// Without any PCI device the bus may not be ready yet.
+static bool
+pci_devices_absent(pci_module_info* pci, const driver_pci_id* ids, size_t count)
+{
+	pci_info info;
+	long i = 0;
+	while (pci->get_nth_pci_info(i, &info) == B_OK) {
+		for (size_t k = 0; k < count; k++) {
+			if ((ids[k].vendor == info.vendor_id || ids[k].vendor == DRIVER_PCI_ID_ANY)
+				&& (ids[k].device == info.device_id || ids[k].device == DRIVER_PCI_ID_ANY)) {
+				return false;
+			}
+		}
+		i++;
+	}
+	return i > 0;
+}
+
+
+// A published MMC host can still be enumerating its SDIO functions. Leave
+// the driver's normal probe in charge if there is such a host.
+static bool
+mmc_bus_absent()
+{
+	recursive_lock* lock = device_manager_get_lock();
+	if (recursive_lock_trylock(lock) != B_OK)
+		return false;
+	RecursiveLocker locker(lock, true);
+
+	device_manager_info* manager;
+	if (get_module(B_DEVICE_MANAGER_MODULE_NAME, (module_info**)&manager) != B_OK)
+		return false;
+	device_attr attributes[] = {
+		{ B_DEVICE_BUS, B_STRING_TYPE, { .string = "mmc" } },
+		{}
+	};
+	device_node* root = manager->get_root_node();
+	device_node* node = NULL;
+	status_t status = B_ERROR;
+	if (root != NULL) {
+		status = manager->find_child_node(root, attributes, &node);
+		if (status == B_OK)
+			manager->put_node(node);
+		manager->put_node(root);
+	}
+	put_module(B_DEVICE_MANAGER_MODULE_NAME);
+	return status == B_ENTRY_NOT_FOUND;
+}
+
+
+static bool
+can_defer_usb_driver(const char* path, int attribute)
+{
+	static_assert(sizeof(usb_support_descriptor) == 8
+		&& offsetof(usb_support_descriptor, vendor) == 4, "USB attribute layout");
+
+	driver_usb_ids_header header;
+	if (_kern_read(attribute, 0, &header, sizeof(header)) != sizeof(header)
+		|| header.magic != DRIVER_USB_IDS_MAGIC || header.usb_count == 0
+		|| (header.flags & ~DRIVER_CHECK_MMC) != 0
+		|| header.usb_count + header.pci_count > DRIVER_USB_IDS_MAX) {
+		return false;
+	}
+
+	const size_t usbBytes = header.usb_count * sizeof(usb_support_descriptor);
+	const size_t size = usbBytes + header.pci_count * sizeof(driver_pci_id);
+	uint8* data = (uint8*)malloc(size + 1);
+	MemoryDeleter deleter(data);
+	if (data == NULL || _kern_read(attribute, sizeof(header), data, size + 1)
+			!= (ssize_t)size) {
+		return false;
+	}
+
+	if ((header.flags & DRIVER_CHECK_MMC) != 0 && !mmc_bus_absent())
+		return false;
+
+	if (header.pci_count != 0) {
+		pci_module_info* pci;
+		if (get_module(B_PCI_MODULE_NAME, (module_info**)&pci) != B_OK)
+			return false;
+		bool absent = pci_devices_absent(pci, (driver_pci_id*)(data + usbBytes),
+			header.pci_count);
+		put_module(B_PCI_MODULE_NAME);
+		if (!absent)
+			return false;
+	}
+
+	usb_driver_probe_module* usb;
+	if (get_module(USB_DRIVER_PROBE_MODULE_NAME, (module_info**)&usb) != B_OK)
+		return false;
+	bool defer = usb->can_defer(get_leaf(path), (usb_support_descriptor*)data,
+		header.usb_count);
+	put_module(USB_DRIVER_PROBE_MODULE_NAME);
+	return defer;
+}
+
+
+/*!	Only skip a driver if every bus it declares can rule out a match.
+	See driver_pci_ids.h and driver_usb_ids.h. Load normally on errors.
 */
 static bool
 driver_lacks_hardware(const char* path)
@@ -303,8 +412,13 @@ driver_lacks_hardware(const char* path)
 
 	FileDescriptorCloser attribute(_kern_open_attr(file.Get(), NULL,
 		DRIVER_PCI_IDS_ATTRIBUTE, B_RAW_TYPE, O_RDONLY));
-	if (!attribute.IsSet())
-		return false;
+	bool usb = !attribute.IsSet();
+	if (usb) {
+		attribute.SetTo(_kern_open_attr(file.Get(), NULL, DRIVER_USB_IDS_ATTRIBUTE,
+			B_RAW_TYPE, O_RDONLY));
+		if (!attribute.IsSet())
+			return false;
+	}
 
 	// Only believe files in packages. Overwriting a driver with another one
 	// leaves the attributes of the old one in place.
@@ -315,6 +429,9 @@ driver_lacks_hardware(const char* path)
 		|| strcmp(fsInfo.fsh_name, "packagefs") != 0) {
 		return false;
 	}
+
+	if (usb)
+		return can_defer_usb_driver(path, attribute.Get());
 
 	pci_module_info* pci;
 	if (get_module(B_PCI_MODULE_NAME, (module_info**)&pci) != B_OK)
@@ -334,27 +451,9 @@ driver_lacks_hardware(const char* path)
 			break;
 		position += bytesRead;
 
-		// Without any PCI device this stays false.
-		lacksHardware = false;
-		bool found = false;
-		pci_info info;
-		for (long i = 0; !found && pci->get_nth_pci_info(i, &info) == B_OK;
-				i++) {
-			lacksHardware = true;
-			for (size_t k = 0; k < bytesRead / sizeof(driver_pci_id); k++) {
-				if ((ids[k].vendor == info.vendor_id
-						|| ids[k].vendor == DRIVER_PCI_ID_ANY)
-					&& (ids[k].device == info.device_id
-						|| ids[k].device == DRIVER_PCI_ID_ANY)) {
-					found = true;
-					break;
-				}
-			}
-		}
-		if (found || !lacksHardware) {
-			lacksHardware = false;
+		lacksHardware = pci_devices_absent(pci, ids, bytesRead / sizeof(driver_pci_id));
+		if (!lacksHardware)
 			break;
-		}
 	}
 
 	put_module(B_PCI_MODULE_NAME);
@@ -629,17 +728,6 @@ get_priority(const char* path)
 	}
 
 	return -1;
-}
-
-
-static const char*
-get_leaf(const char* path)
-{
-	const char* name = strrchr(path, '/');
-	if (name == NULL)
-		return path;
-
-	return name + 1;
 }
 
 
@@ -1276,7 +1364,7 @@ try_drivers(DriverEntryList& list)
 	}
 
 	if (skipped > 0) {
-		dprintf("devfs: %" B_PRId32 " drivers not loaded, their PCI devices are "
+		dprintf("devfs: %" B_PRId32 " drivers not loaded, their devices are "
 			"not there\n", skipped);
 	}
 

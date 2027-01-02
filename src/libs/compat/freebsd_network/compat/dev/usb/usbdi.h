@@ -222,7 +222,14 @@ struct usb_device_id {
 	unsigned long driver_info;
 } __aligned(32);
 
+// Only drivers opting into SetDriverUsbIds have their device tables
+// read by the build tool. Keep the declaration alongside the probe data.
+#ifdef HAIKU_USB_IDS
+#include <driver_usb_ids.h>
+#define USB_PNP_HOST_INFO(table) DRIVER_USB_IDS(table, "freebsd", table)
+#else
 #define USB_PNP_HOST_INFO(table)
+#endif
 #define USB_PNP_DEVICE_INFO(table)
 #define USB_PNP_DUAL_INFO(table)
 

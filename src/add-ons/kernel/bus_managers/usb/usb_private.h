@@ -168,6 +168,9 @@ public:
 											bool added);
 		void							RescanDrivers(rescan_item *rescanItem);
 
+		bool							CanDeferDriver(const char *name,
+											usb_support_descriptor *ids, size_t count);
+
 		// USB API
 		status_t						RegisterDriver(const char *driverName,
 											const usb_support_descriptor *

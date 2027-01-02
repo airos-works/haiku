@@ -8,3 +8,5 @@ KernelAddon usb_davicom :
 	DavicomDevice.cpp
 	Settings.cpp
 	;
+
+SetDriverUsbIds usb_davicom ;

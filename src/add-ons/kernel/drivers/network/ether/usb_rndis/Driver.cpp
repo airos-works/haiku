@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <driver_usb_ids.h>
 #include <lock.h>
 
 #include "Driver.h"
@@ -144,6 +145,8 @@ init_driver()
 			.product = 0x6864,	/* GT-I9070 */
 		}
 	};
+
+	DRIVER_USB_IDS(rndis, "native", supportDescriptors);
 
 	gUSBModule->register_driver(DRIVER_NAME, supportDescriptors, B_COUNT_OF(supportDescriptors),
 		NULL);

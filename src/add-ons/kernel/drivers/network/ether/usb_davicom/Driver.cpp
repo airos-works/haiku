@@ -15,6 +15,7 @@
 
 #include <stdio.h>
 
+#include <driver_usb_ids.h>
 #include <lock.h>
 #include <util/AutoLock.h>
 
@@ -44,6 +45,8 @@ DeviceInfo gSupportedDevices[] = {
 	{ { 0x0fe6, 0x8101 }, "Sunrising SR9600" },
 	{ { 0x0fe6, 0x9700 }, "Kontron DM9601" }
 };
+
+DRIVER_USB_IDS(davicom, "U16:vendor;U16:device", gSupportedDevices);
 
 
 DavicomDevice *

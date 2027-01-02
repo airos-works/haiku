@@ -5,7 +5,7 @@ UseHeaders [ FDirName $(HAIKU_TOP) src libs compat freebsd_network compat ]
 UsePrivateHeaders net system ;
 UsePrivateKernelHeaders ;
 
-SubDirCcFlags [ FDefines _KERNEL=1 FBSD_DRIVER=1 ] ;
+SubDirCcFlags [ FDefines _KERNEL=1 FBSD_DRIVER=1 HAIKU_USB_IDS=1 ] ;
 
 UseHeaders [ FDirName $(SUBDIR) ] : true ;
 
@@ -29,3 +29,5 @@ Includes [ FGristFiles if_aue.c ] : <src!libs!compat!freebsd_network>usbdevs.h ;
 ObjectHdrs [ FGristFiles acphy$(SUFOBJ) ]
 	: [ FDirName $(HAIKU_COMMON_PLATFORM_OBJECT_DIR) libs compat freebsd_network ] ;
 Includes [ FGristFiles acphy.c ] : <src!libs!compat!freebsd_network>miidevs.h ;
+
+SetDriverUsbIds pegasus ;

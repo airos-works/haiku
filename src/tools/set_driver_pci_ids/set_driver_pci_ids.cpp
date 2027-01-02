@@ -4,8 +4,8 @@
  */
 
 
-/*!	Reads the tables a driver declares with DRIVER_PCI_IDS() from its file, and
-	puts the PCI IDs in an attribute of it. See driver_pci_ids.h.
+/*!	Collect PCI and USB tables from a legacy driver for the kernel's hardware
+	check. See driver_pci_ids.h and driver_usb_ids.h.
 */
 
 
@@ -26,6 +26,7 @@
 #include <TypeConstants.h>
 
 #include <driver_pci_ids.h>
+#include <driver_usb_ids.h>
 
 
 // The parts of ELF that are needed. Only 64 bit, little endian files are read;
@@ -379,14 +380,100 @@ operator==(const driver_pci_id& a, const driver_pci_id& b)
 }
 
 
+// usb_support_descriptor in a little-endian 64-bit driver.
+struct UsbId {
+	uint8_t deviceClass, subclass, protocol, padding;
+	uint16_t vendor, product;
+};
+
+
+static void
+collect_usb(const Driver& driver, std::vector<UsbId>& usb)
+{
+	const ElfSection* section = driver.FindSection(DRIVER_USB_IDS_SECTION);
+	if (section == NULL || section->size == 0 || section->size % sizeof(Table) != 0)
+		fail("does not declare any USB IDs");
+
+	for (uint64_t offset = 0; offset < section->size; offset += sizeof(Table)) {
+		const uint64_t address = section->address + offset;
+		Table table;
+		memcpy(&table, driver.DataAt(address, sizeof(Table)), sizeof(Table));
+		if (table.magic != DRIVER_PCI_IDS_MAGIC || table.entrySize == 0
+			|| table.count == 0 || table.count > DRIVER_USB_IDS_MAX) {
+			fail("invalid USB table");
+		}
+		const std::string format = driver.StringAt(driver.PointerAt(
+			address + offsetof(Table, format)));
+		const uint8_t* entries = driver.DataAt(driver.PointerAt(
+			address + offsetof(Table, entries)), table.count * table.entrySize);
+		Field vendor, product;
+		if (format == "native") {
+			if (table.entrySize != sizeof(UsbId))
+				fail("invalid USB descriptor size");
+		} else if (format == "freebsd") {
+			if (table.entrySize != 32)
+				fail("invalid FreeBSD USB ID size");
+		} else
+			parse_format(format, table.entrySize, vendor, product);
+
+		for (size_t i = 0; i < table.count; i++) {
+			const uint8_t* entry = entries + i * table.entrySize;
+			UsbId id = {};
+			if (format == "native")
+				memcpy(&id, entry, sizeof(id));
+			else if (format == "freebsd") {
+				// usb_device_id starts with match flags, vendor and product.
+				// Additional constraints can only narrow the driver's match.
+				if ((entry[0] & 3) != 3)
+					fail("FreeBSD USB entry without vendor and product");
+				memcpy(&id.vendor, entry + 2, 2);
+				memcpy(&id.product, entry + 4, 2);
+			} else {
+				id.vendor = vendor.Get(entry);
+				id.product = product.Get(entry);
+			}
+			usb.push_back(id);
+		}
+	}
+}
+
+
+static void
+write_usb(int fd, const std::vector<UsbId>& usb,
+	const std::vector<driver_pci_id>& pci, uint32 flags)
+{
+	if (usb.empty() || usb.size() + pci.size() > DRIVER_USB_IDS_MAX)
+		fail("invalid number of USB and PCI IDs");
+	driver_usb_ids_header header = {DRIVER_USB_IDS_MAGIC, flags, (uint16)usb.size(),
+		(uint16)pci.size()};
+	size_t usbBytes = usb.size() * sizeof(UsbId);
+	size_t pciBytes = pci.size() * sizeof(driver_pci_id);
+	std::vector<uint8_t> data(sizeof(header) + usbBytes + pciBytes);
+	memcpy(&data[0], &header, sizeof(header));
+	memcpy(&data[sizeof(header)], &usb[0], usbBytes);
+	if (pciBytes != 0)
+		memcpy(&data[sizeof(header) + usbBytes], &pci[0], pciBytes);
+	fs_remove_attr(fd, DRIVER_PCI_IDS_ATTRIBUTE);
+	fs_remove_attr(fd, DRIVER_USB_IDS_ATTRIBUTE);
+	if (fs_write_attr(fd, DRIVER_USB_IDS_ATTRIBUTE, B_RAW_TYPE, 0, &data[0],
+			data.size()) != (ssize_t)data.size()) {
+		fail("could not write USB IDs");
+	}
+}
+
+
 int
 main(int argc, char** argv)
 {
 	const bool print = argc == 3 && strcmp(argv[1], "-p") == 0;
-	if (argc != 2 && !print) {
-		fprintf(stderr, "usage: %s [-p] <driver>\n"
+	const bool usbOnly = argc == 3 && strcmp(argv[1], "-u") == 0;
+	const bool sdio = argc == 3 && strcmp(argv[1], "-s") == 0;
+	const bool both = sdio || (argc == 3 && strcmp(argv[1], "-b") == 0);
+	if (argc != 2 && !print && !usbOnly && !both) {
+		fprintf(stderr, "usage: %s [-p | -u | -b | -s] <driver>\n"
 			"Puts the PCI IDs the driver declares in an attribute, or only "
-			"prints them (-p).\n", argv[0]);
+			"prints them (-p). Use -u for USB, -b for USB and PCI, -s for USB, "
+			"PCI and SDIO.\n", argv[0]);
 		return 1;
 	}
 	sPath = argv[argc - 1];
@@ -412,6 +499,15 @@ main(int argc, char** argv)
 
 	// collect the IDs
 	Driver driver(file);
+	std::vector<UsbId> usb;
+	if (usbOnly || both) {
+		collect_usb(driver, usb);
+		if (usbOnly) {
+			write_usb(fd, usb, std::vector<driver_pci_id>(), 0);
+			return 0;
+		}
+	}
+
 	const ElfSection* section = driver.FindSection(DRIVER_PCI_IDS_SECTION);
 	if (section == NULL || section->size == 0
 		|| section->size % sizeof(Table) != 0) {
@@ -461,6 +557,11 @@ main(int argc, char** argv)
 		fail("the tables are empty");
 	std::sort(ids.begin(), ids.end());
 	ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+
+	if (both) {
+		write_usb(fd, usb, ids, sdio ? DRIVER_CHECK_MMC : 0);
+		return 0;
+	}
 
 	if (print) {
 		for (size_t i = 0; i < ids.size(); i++)

@@ -7,3 +7,5 @@ KernelAddon usb_rndis :
 	Driver.cpp
 	RNDISDevice.cpp
 	;
+
+SetDriverUsbIds usb_rndis ;

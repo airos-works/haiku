@@ -180,6 +180,27 @@ rule KernelMergeObject
 	MergeObjectFromObjects $(1) : $(2:S=$(SUFOBJ)) : $(4) ;
 }
 
+# SetDriverUsbIds <driver> [ : pci [ sdio ] ] ;
+# Only for drivers whose USB (and optionally PCI) tables cover every bus.
+rule SetDriverUsbIds target : otherBus
+{
+	Depends $(target) : <build>set_driver_pci_ids ;
+	if sdio in $(otherBus) {
+		USB_IDS_OPTION on $(target) = -s ;
+	} else if pci in $(otherBus) {
+		USB_IDS_OPTION on $(target) = -b ;
+	} else {
+		USB_IDS_OPTION on $(target) = -u ;
+	}
+	SetDriverUsbIds1 $(target) : <build>set_driver_pci_ids ;
+}
+
+actions SetDriverUsbIds1
+{
+	$(HOST_ADD_BUILD_COMPATIBILITY_LIB_DIR) \
+	$(2[1]) $(USB_IDS_OPTION) "$(1)"
+}
+
 rule SetDriverPciIds target
 {
 	# SetDriverPciIds <driver> ;

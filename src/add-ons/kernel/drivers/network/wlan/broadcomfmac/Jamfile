@@ -51,3 +51,8 @@ KernelAddon broadcomfmac :
 if $(TARGET_ARCH) = arm64 {
 	SubInclude HAIKU_TOP src add-ons kernel drivers network wlan broadcomfmac host ;
 }
+
+# On arm64 the driver also detects the Pi's private SDIO host.
+if $(TARGET_ARCH) != arm64 {
+	SetDriverPciIds broadcomfmac ;
+}

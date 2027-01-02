@@ -13,6 +13,7 @@
 #include <USB_rle.h>
 
 #include <ByteOrder.h>
+#include <driver_usb_probe.h>
 
 #define USB_MODULE_NAME "module"
 
@@ -1078,6 +1079,19 @@ device_std_ops(int32 op, ...)
 }
 
 
+static bool
+can_defer_driver(const char *name, usb_support_descriptor *ids, size_t count)
+{
+	return gUSBStack->CanDeferDriver(name, ids, count);
+}
+
+
+static usb_driver_probe_module sDriverProbe = {
+	{ USB_DRIVER_PROBE_MODULE_NAME, 0, device_std_ops },
+	can_defer_driver
+};
+
+
 usb_device_interface gUSBDeviceModule = {
 	{
 		{
@@ -1108,5 +1122,6 @@ module_info *modules[] = {
 	(module_info *)&gModuleInfoV3,
 	(module_info *)&gForControllerModule,
 	(module_info *)&gUSBDeviceModule,
+	(module_info *)&sDriverProbe,
 	NULL
 };

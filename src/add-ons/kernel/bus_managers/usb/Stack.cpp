@@ -433,6 +433,37 @@ Stack::RescanDrivers(rescan_item *rescanItem)
 }
 
 
+// A legacy driver can be left unloaded only after we have arranged a
+// rescan on attachment. Check for existing devices under the same lock,
+// so a device cannot arrive between the check and registration.
+bool
+Stack::CanDeferDriver(const char *name, usb_support_descriptor *ids, size_t count)
+{
+	// The caller can hold a devfs lock needed during exploration.
+	if (mutex_lock_with_timeout(&fExploreLock, B_RELATIVE_TIMEOUT, 0) != B_OK)
+		return false;
+	MutexLocker locker(fExploreLock, true);
+
+	// Keep the registration even on a match. Some drivers (notably the
+	// FreeBSD compatibility layer) probe once without installing hooks.
+	if (RegisterDriver(name, ids, count, NULL) != B_OK)
+		return false;
+
+	usb_notify_hooks hooks = {};
+	for (int32 i = 0; i < fBusManagers.Count(); i++) {
+		Hub *hub = fBusManagers.ElementAt(i)->GetRootHub();
+		// Without hooks ReportDevice only tests for a match, including
+		// alternate interfaces and devices downstream of hubs.
+		if (hub != NULL && hub->ReportDevice(ids, count, &hooks, NULL, true, true)
+				!= B_UNSUPPORTED) {
+			return false;
+		}
+	}
+
+	return true;
+}
+
+
 status_t
 Stack::RegisterDriver(const char *driverName,
 	const usb_support_descriptor *descriptors,
@@ -442,59 +473,56 @@ Stack::RegisterDriver(const char *driverName,
 	if (!driverName)
 		return B_BAD_VALUE;
 
-	if (!Lock())
+	MutexLocker locker(fStackLock);
+	if (!locker.IsLocked())
 		return B_ERROR;
 
-	usb_driver_info *element = fDriverList;
-	while (element) {
-		if (strcmp(element->driver_name, driverName) == 0) {
-			// we already have an entry for this driver, just update it
-			free((char *)element->republish_driver_name);
-			element->republish_driver_name = strdup(republishDriverName);
+	usb_driver_info **link = &fDriverList;
+	while (*link != NULL && strcmp((*link)->driver_name, driverName) != 0)
+		link = &(*link)->link;
 
-			free(element->support_descriptors);
-			size_t descriptorsSize = descriptorCount * sizeof(usb_support_descriptor);
-			element->support_descriptors = (usb_support_descriptor *)malloc(descriptorsSize);
-			memcpy(element->support_descriptors, descriptors, descriptorsSize);
-			element->support_descriptor_count = descriptorCount;
+	const size_t size = descriptorCount * sizeof(usb_support_descriptor);
+	usb_driver_info *info = *link;
+	if (info != NULL && info->republish_driver_name == NULL
+		&& republishDriverName == NULL
+		&& info->support_descriptor_count == descriptorCount
+		&& (size == 0 || memcmp(info->support_descriptors, descriptors, size) == 0)) {
+		return B_OK;
+	}
 
-			Unlock();
-			return B_OK;
+	// Allocate before replacing a registration. A failed probe must not
+	// lose a driver's previous hotplug notification.
+	usb_support_descriptor *copy = NULL;
+	if (size != 0) {
+		copy = (usb_support_descriptor *)malloc(size);
+		if (copy == NULL)
+			return B_NO_MEMORY;
+		memcpy(copy, descriptors, size);
+	}
+	char *republish = NULL;
+	if (republishDriverName != NULL) {
+		republish = strdup(republishDriverName);
+		if (republish == NULL) {
+			free(copy);
+			return B_NO_MEMORY;
 		}
-
-		element = element->link;
 	}
-
-	// this is a new driver, add it to the driver list
-	usb_driver_info *info = new(std::nothrow) usb_driver_info;
-	if (!info) {
-		Unlock();
-		return B_NO_MEMORY;
+	if (info == NULL) {
+		info = new(std::nothrow) usb_driver_info();
+		if (info == NULL || (info->driver_name = strdup(driverName)) == NULL) {
+			delete info;
+			free(copy);
+			free(republish);
+			return B_NO_MEMORY;
+		}
+	} else {
+		free((char *)info->republish_driver_name);
+		free(info->support_descriptors);
 	}
-
-	info->driver_name = strdup(driverName);
-	info->republish_driver_name = strdup(republishDriverName);
-
-	size_t descriptorsSize = descriptorCount * sizeof(usb_support_descriptor);
-	info->support_descriptors = (usb_support_descriptor *)malloc(descriptorsSize);
-	memcpy(info->support_descriptors, descriptors, descriptorsSize);
+	info->republish_driver_name = republish;
+	info->support_descriptors = copy;
 	info->support_descriptor_count = descriptorCount;
-
-	info->notify_hooks.device_added = NULL;
-	info->notify_hooks.device_removed = NULL;
-	info->cookies = NULL;
-	info->link = NULL;
-
-	if (fDriverList) {
-		usb_driver_info *element = fDriverList;
-		while (element->link)
-			element = element->link;
-
-		element->link = info;
-	} else
-		fDriverList = info;
-
-	Unlock();
+	*link = info;
 	return B_OK;
 }
 
