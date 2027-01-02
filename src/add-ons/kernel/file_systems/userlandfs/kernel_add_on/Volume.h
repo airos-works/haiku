@@ -9,6 +9,7 @@
 
 #include <Referenceable.h>
 
+#include <condition_variable.h>
 #include <kernel/lock.h>
 
 #include "FSCapabilities.h"
@@ -295,6 +296,10 @@ private:
 									bool partialTransfer,
 									size_t bytesTransferred);
 
+	static	status_t			_CompletionThread(void* data);
+			void				_StopCompletionThread();
+			status_t			_SendCompletion(IterativeFDIOCookie* cookie);
+
 	inline	bool				HasVNodeCapability(VNode* vnode,
 									int capability) const;
 
@@ -318,6 +323,15 @@ private:
 			IORequestStructMap*	fIORequestInfosByStruct;
 			int32				fLastIORequestID;
 	volatile bool				fVNodeCountingEnabled;
+
+			// Protected by fLock. Count submissions until their finished
+			// hook runs, including those not yet on the list at unmount.
+			ConditionVariable	fCompletionCondition;
+			IterativeFDIOCookie* fFirstCompletion;
+			IterativeFDIOCookie* fLastCompletion;
+			thread_id			fCompletionThread;
+			int32				fPendingIO;
+			bool				fStopping;
 };
 
 

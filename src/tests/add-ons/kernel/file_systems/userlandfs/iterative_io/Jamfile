@@ -1,0 +1,5 @@
+SubDir HAIKU_TOP src tests add-ons kernel file_systems userlandfs iterative_io ;
+
+UsePrivateKernelHeaders ;
+Addon iterative_io_testfs : iterative_io_testfs.cpp
+	: libuserlandfs_haiku_kernel.so [ TargetLibsupc++ ] ;

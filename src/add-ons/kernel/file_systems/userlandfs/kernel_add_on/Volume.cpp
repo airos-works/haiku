@@ -181,6 +181,11 @@ struct Volume::IterativeFDIOCookie : public BReferenceable {
 	const file_io_vec*	vecs;
 	uint32				vecCount;
 
+	IterativeFDIOCookie* next;
+	status_t			status;
+	bool				partialTransfer;
+	size_t				bytesTransferred;
+
 	IterativeFDIOCookie(Volume* volume, int fd, int32 requestID,
 		void* clientCookie, off_t offset, const file_io_vec* vecs,
 		uint32 vecCount)
@@ -310,15 +315,22 @@ Volume::Volume(FileSystem* fileSystem, fs_volume* fsVolume)
 	fIORequestInfosByID(NULL),
 	fIORequestInfosByStruct(NULL),
 	fLastIORequestID(0),
-	fVNodeCountingEnabled(false)
+	fVNodeCountingEnabled(false),
+	fFirstCompletion(NULL),
+	fLastCompletion(NULL),
+	fCompletionThread(-1),
+	fPendingIO(0),
+	fStopping(false)
 {
 	mutex_init(&fLock, "userlandfs volume");
+	fCompletionCondition.Init(this, "userlandfs I/O completion");
 }
 
 
 // destructor
 Volume::~Volume()
 {
+	_StopCompletionThread();
 	mutex_destroy(&fLock);
 
 	delete fIORequestInfosByID;
@@ -742,23 +754,35 @@ Volume::DoIterativeFDIO(int fd, int32 requestID, void* clientCookie,
 		RETURN_ERROR(B_NO_MEMORY);
 	}
 
-	// we need another reference, so we can still access the cookie below
-	cookie->AcquireReference();
+	BReference<IterativeFDIOCookie> submitter(cookie, true);
+	MutexLocker locker(fLock);
+	if (fStopping)
+		return B_CANCELED;
 
-// TODO: Up to this point we're responsible for calling the finished hook on
-// error!
-	// call the kernel function
-	error = do_iterative_fd_io(fd, request, &_IterativeFDIOGetVecs,
+	// Only volumes that pass requests to a descriptor need this thread.
+	if (fCompletionThread < 0) {
+		fCompletionThread = spawn_kernel_thread(&_CompletionThread,
+			"userlandfs I/O completion", B_NORMAL_PRIORITY, this);
+		if (fCompletionThread < B_OK)
+			return fCompletionThread;
+		resume_thread(fCompletionThread);
+	}
+
+	fPendingIO++;
+	cookie->AcquireReference();
+	locker.Unlock();
+
+	// Once submitted, even a synchronous failure calls the finished hook.
+	// Report the result there only: on a failed submission reply the server
+	// would free its cookie before the queued callback can use it.
+	do_iterative_fd_io(fd, request, &_IterativeFDIOGetVecs,
 		&_IterativeFDIOFinished, cookie);
 
-	// unset the vecs -- they are on the stack an will become invalid when we
-	// return
-	MutexLocker _(fLock);
+	// The vectors belong to the submitting thread's stack.
+	locker.Lock();
 	cookie->vecs = NULL;
 	cookie->vecCount = 0;
-	cookie->ReleaseReference();
-
-	return error;
+	return B_OK;
 }
 
 
@@ -837,6 +861,7 @@ Volume::Mount(const char* device, uint32 flags, const char* parameters)
 status_t
 Volume::Unmount()
 {
+	_StopCompletionThread();
 	status_t error = _Unmount();
 
 	// free the memory associated with the maps
@@ -4641,6 +4666,7 @@ Volume::_UnregisterIORequest(int32 requestID)
 	if (IORequestInfo* info = fIORequestInfosByID->Lookup(requestID)) {
 		fIORequestInfosByID->Remove(info);
 		fIORequestInfosByStruct->Remove(info);
+		delete info;
 		return B_OK;
 	}
 
@@ -4771,18 +4797,80 @@ Volume::_IterativeFDIOFinished(void* _cookie, io_request* ioRequest,
 	IterativeFDIOCookie* cookie = (IterativeFDIOCookie*)_cookie;
 	Volume* volume = cookie->volume;
 
-	// At any rate, we're done with the cookie after this call -- it will not
-	// be used anymore.
-	BReference<IterativeFDIOCookie> _(cookie, true);
+	// The kernel request can go away as soon as we return. Retain only
+	// the result and transfer our cookie reference to the worker. Never
+	// wait for a free port or a server reply on the disk's notifier.
+	volume->_UnregisterIORequest(cookie->requestID);
+	cookie->status = status;
+	cookie->partialTransfer = partialTransfer;
+	cookie->bytesTransferred = bytesTransferred;
+	cookie->next = NULL;
 
-	// We also want to dispose of the request.
-	IORequestRemover _2(volume, cookie->requestID);
+	MutexLocker locker(volume->fLock);
+	if (volume->fLastCompletion != NULL)
+		volume->fLastCompletion->next = cookie;
+	else
+		volume->fFirstCompletion = cookie;
+	volume->fLastCompletion = cookie;
+	volume->fPendingIO--;
+	volume->fCompletionCondition.NotifyAll();
+	return B_OK;
+}
 
+
+/*static*/ status_t
+Volume::_CompletionThread(void* data)
+{
+	Volume* volume = (Volume*)data;
+	for (;;) {
+		MutexLocker locker(volume->fLock);
+		IterativeFDIOCookie* cookie = volume->fFirstCompletion;
+		if (cookie == NULL) {
+			if (volume->fStopping && volume->fPendingIO == 0)
+				return B_OK;
+
+			ConditionVariableEntry entry;
+			volume->fCompletionCondition.Add(&entry);
+			locker.Unlock();
+			entry.Wait();
+			continue;
+		}
+
+		volume->fFirstCompletion = cookie->next;
+		if (volume->fFirstCompletion == NULL)
+			volume->fLastCompletion = NULL;
+		locker.Unlock();
+
+		volume->_SendCompletion(cookie);
+		cookie->ReleaseReference();
+	}
+}
+
+
+void
+Volume::_StopCompletionThread()
+{
+	MutexLocker locker(fLock);
+	fStopping = true;
+	if (fCompletionThread < 0)
+		return;
+
+	fCompletionCondition.NotifyAll();
+	locker.Unlock();
+	wait_for_thread(fCompletionThread, NULL);
+	locker.Lock();
+	fCompletionThread = -1;
+}
+
+
+status_t
+Volume::_SendCompletion(IterativeFDIOCookie* cookie)
+{
 	// get a free port
-	RequestPort* port = volume->fFileSystem->GetPortPool()->AcquirePort();
+	RequestPort* port = fFileSystem->GetPortPool()->AcquirePort();
 	if (!port)
 		return B_ERROR;
-	PortReleaser _3(volume->fFileSystem->GetPortPool(), port);
+	PortReleaser portReleaser(fFileSystem->GetPortPool(), port);
 
 	// prepare the request
 	RequestAllocator allocator(port->GetPort());
@@ -4791,17 +4879,17 @@ Volume::_IterativeFDIOFinished(void* _cookie, io_request* ioRequest,
 	if (error != B_OK)
 		return error;
 
-	request->volume = volume->fUserlandVolume;
+	request->volume = fUserlandVolume;
 	request->cookie = cookie->clientCookie;
 	request->request = cookie->requestID;
-	request->status = status;
-	request->partialTransfer = partialTransfer;
-	request->bytesTransferred = bytesTransferred;
+	request->status = cookie->status;
+	request->partialTransfer = cookie->partialTransfer;
+	request->bytesTransferred = cookie->bytesTransferred;
 
 	// send the request
-	KernelRequestHandler handler(volume, ITERATIVE_IO_FINISHED_REPLY);
+	KernelRequestHandler handler(this, ITERATIVE_IO_FINISHED_REPLY);
 	IterativeIOFinishedReply* reply;
-	error = volume->_SendRequest(port, &allocator, &handler, (Request**)&reply);
+	error = _SendRequest(port, &allocator, &handler, (Request**)&reply);
 	if (error != B_OK)
 		return error;
 	RequestReleaser requestReleaser(port, reply);

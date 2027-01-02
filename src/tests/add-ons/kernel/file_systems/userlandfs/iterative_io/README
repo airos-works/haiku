@@ -1,0 +1,20 @@
+Build iterative_io_testfs and copy it to
+/boot/system/non-packaged/add-ons/userlandfs in a disposable test VM.
+Use a local disk with at least 1 MiB of readable data. The add-on exposes
+the first MiB read-only. Mount only one instance at a time.
+
+    disk=/dev/disk/ata/0/master/raw
+    dir=$(mktemp -d)
+    mkdir "$dir/testfs"
+    mount -t userlandfs -p "iterative_io_testfs $disk" "$dir/testfs"
+    time (dd if="$dir/testfs/data" of="$dir/first" bs=4096 count=1
+          dd if="$dir/testfs/data" of="$dir/second" bs=4096 count=1 skip=128)
+    time unmount "$dir/testfs"
+    dd if="$disk" bs=4096 count=1 | cmp "$dir/first" -
+    dd if="$disk" bs=4096 count=1 skip=128 | cmp "$dir/second" -
+    grep 'iterative_io_testfs: started' /var/log/syslog | tail -1
+
+Both reads should complete before the first 500 ms callback delay ends
+on an idle VM. Unmount should then wait for the outstanding callbacks.
+The two comparisons should succeed and the syslog entry should show
+equal, nonzero counts. Read-ahead can increase the number of callbacks.
