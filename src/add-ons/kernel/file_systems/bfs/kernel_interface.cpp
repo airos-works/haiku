@@ -2195,8 +2195,9 @@ bfs_close_attr(fs_volume* _volume, fs_vnode* _file, void* cookie)
 static status_t
 bfs_free_attr_cookie(fs_volume* _volume, fs_vnode* _file, void* cookie)
 {
-	((Inode*)_file->private_node)->Closed();
-	delete (attr_cookie*)cookie;
+	Inode* inode = (Inode*)_file->private_node;
+	Attribute::FreeCookie(inode, (attr_cookie*)cookie);
+	inode->Closed();
 	return B_OK;
 }
 
@@ -2210,7 +2211,7 @@ bfs_read_attr(fs_volume* _volume, fs_vnode* _file, void* _cookie, off_t pos,
 	attr_cookie* cookie = (attr_cookie*)_cookie;
 	Inode* inode = (Inode*)_file->private_node;
 
-	Attribute attribute(inode, cookie);
+	Attribute attribute(inode);
 
 	return attribute.Read(cookie, pos, (uint8*)buffer, _length);
 }
@@ -2227,14 +2228,14 @@ bfs_write_attr(fs_volume* _volume, fs_vnode* _file, void* _cookie,
 	Inode* inode = (Inode*)_file->private_node;
 
 	Transaction transaction(volume, inode->BlockNumber());
-	Attribute attribute(inode, cookie);
+	Attribute attribute(inode);
 
 	bool created;
 	status_t status = attribute.Write(transaction, cookie, pos,
 		(const uint8*)buffer, _length, &created);
 	if (status == B_OK) {
 		status = transaction.Done();
-		if (status == B_OK) {
+		if (status == B_OK && !attribute.IsUnlinked()) {
 			notify_attribute_changed(volume->ID(), inode->ParentID(),
 				inode->ID(), cookie->name,
 				created ? B_ATTR_CREATED : B_ATTR_CHANGED);
@@ -2256,9 +2257,9 @@ bfs_read_attr_stat(fs_volume* _volume, fs_vnode* _file, void* _cookie,
 	attr_cookie* cookie = (attr_cookie*)_cookie;
 	Inode* inode = (Inode*)_file->private_node;
 
-	Attribute attribute(inode, cookie);
+	Attribute attribute(inode);
 
-	return attribute.Stat(*stat);
+	return attribute.Stat(cookie, *stat);
 }
 
 
@@ -2299,9 +2300,8 @@ bfs_remove_attr(fs_volume* _volume, fs_vnode* _node, const char* name)
 
 	Transaction transaction(volume, inode->BlockNumber());
 
-	status = inode->RemoveAttribute(transaction, name);
-	if (status == B_OK)
-		status = transaction.Done();
+	Attribute attribute(inode);
+	status = attribute.Remove(transaction, name);
 	if (status == B_OK) {
 		notify_attribute_changed(volume->ID(), inode->ParentID(), inode->ID(),
 			name, B_ATTR_REMOVED);

@@ -18,39 +18,111 @@
 extern void fill_stat_buffer(Inode* inode, struct stat& stat);
 
 
+// An attribute file stays alive through its vnode reference. For an inline
+// attribute save just the small_data record so removing it needs no disk
+// space. Only a subsequent write needs an anonymous attribute file.
+struct UnlinkedAttribute {
+	mutex			lock;
+	int32			references;
+	small_data*		small;
+	Inode*			file;
+
+	UnlinkedAttribute()
+		:
+		references(0),
+		small(NULL),
+		file(NULL)
+	{
+		mutex_init(&lock, "bfs unlinked attribute");
+	}
+
+	~UnlinkedAttribute()
+	{
+		if (file != NULL)
+			put_vnode(file->GetVolume()->FSVolume(), file->ID());
+		free(small);
+		mutex_destroy(&lock);
+	}
+
+	status_t MakeFile(Volume* volume)
+	{
+		Transaction transaction(volume, 0);
+		Inode* inode;
+		status_t status = Inode::Create(transaction, NULL, NULL,
+			S_ATTR | S_FILE | 0666, 0, small->Type(), NULL, NULL, &inode);
+		if (status != B_OK)
+			return status;
+
+		// There is no directory entry. The last put_vnode() frees the file.
+		status = remove_vnode(volume->FSVolume(), inode->ID());
+		if (status == B_OK) {
+			inode->Node().flags |= HOST_ENDIAN_TO_BFS_INT32(INODE_DELETED);
+			inode->Node().flags &= ~HOST_ENDIAN_TO_BFS_INT32(INODE_IN_USE);
+			status = inode->WriteBack(transaction);
+		}
+		status_t commit = transaction.Done();
+		if (status == B_OK)
+			status = commit;
+		if (status == B_OK && small->DataSize() != 0) {
+			size_t length = small->DataSize();
+			status = inode->WriteAt(transaction, 0, small->Data(), &length);
+			if (status == B_OK && length != small->DataSize())
+				status = B_IO_ERROR;
+		}
+		if (status != B_OK) {
+			put_vnode(volume->FSVolume(), inode->ID());
+			return status;
+		}
+
+		file = inode;
+		free(small);
+		small = NULL;
+		return B_OK;
+	}
+};
+
+
 Attribute::Attribute(Inode* inode)
 	:
+	fUnlinked(NULL),
+	fLocker(inode->fAttributeLock, false, false),
 	fNodeGetter(inode->GetVolume()),
 	fInode(inode),
 	fSmall(NULL),
 	fAttribute(NULL),
 	fName(NULL)
 {
-}
-
-
-Attribute::Attribute(Inode* inode, attr_cookie* cookie)
-	:
-	fNodeGetter(inode->GetVolume()),
-	fInode(inode),
-	fSmall(NULL),
-	fAttribute(NULL),
-	fName(NULL)
-{
-	Get(cookie->name);
 }
 
 
 Attribute::~Attribute()
 {
-	Put();
+	if (fUnlinked == NULL)
+		Put();
 }
 
 
 status_t
-Attribute::InitCheck()
+Attribute::_Get(attr_cookie* cookie, Transaction* transaction)
 {
-	return (fSmall != NULL || fAttribute != NULL) ? B_OK : B_NO_INIT;
+	fLocker.Lock();
+	fUnlinked = cookie->unlinked;
+	if (fUnlinked == NULL)
+		return Get(cookie->name);
+
+	// The cookie keeps this object alive. Drop the namespace lock and
+	// journal before taking its private lock: a writer may need both the
+	// journal and space in the file cache.
+	fLocker.Unlock();
+	if (transaction != NULL) {
+		status_t status = transaction->Done();
+		if (status != B_OK)
+			return status;
+	}
+	fLocker.SetTo(fUnlinked->lock, false);
+	fSmall = fUnlinked->small;
+	fAttribute = fUnlinked->file;
+	return B_OK;
 }
 
 
@@ -83,8 +155,10 @@ Attribute::Get(const char* name)
 	// try to find it in the small data region
 	if (recursive_lock_lock(&fInode->SmallDataLock()) == B_OK) {
 		status_t status = fNodeGetter.SetTo(fInode);
-		if (status != B_OK)
+		if (status != B_OK) {
+			recursive_lock_unlock(&fInode->SmallDataLock());
 			return status;
+		}
 
 		fSmall = fInode->FindSmallData(fNodeGetter.Node(), (const char*)name);
 		if (fSmall != NULL)
@@ -119,76 +193,154 @@ status_t
 Attribute::Create(const char* name, type_code type, int openMode,
 	attr_cookie** _cookie)
 {
-	status_t status = CheckAccess(name, openMode);
-	if (status != B_OK)
-		return status;
-
-	bool exists = Get(name) == B_OK;
-	if (exists && (openMode & O_EXCL) != 0)
-		return B_FILE_EXISTS;
-
-	attr_cookie* cookie = new(std::nothrow) attr_cookie;
-	if (cookie == NULL)
-		RETURN_ERROR(B_NO_MEMORY);
-	ObjectDeleter<attr_cookie> cookieDeleter(cookie);
-
-	fName = name;
-
-	// initialize the cookie
-	strlcpy(cookie->name, fName, B_ATTR_NAME_LENGTH);
-	cookie->type = type;
-	cookie->open_mode = openMode;
-	cookie->create = true;
-
-	if (exists && (openMode & O_TRUNC) != 0) {
-		status = _Truncate(openMode);
-		if (status != B_OK)
-			return status;
-	}
-
-	*_cookie = cookieDeleter.Detach();
-	return B_OK;
+	return _Open(name, type, openMode, true, _cookie);
 }
 
 
 status_t
 Attribute::Open(const char* name, int openMode, attr_cookie** _cookie)
 {
-	status_t status = CheckAccess(name, openMode);
-	if (status < B_OK)
-		return status;
+	return _Open(name, 0, openMode, false, _cookie);
+}
 
-	status = Get(name);
-	if (status < B_OK)
+
+status_t
+Attribute::_Open(const char* name, type_code type, int openMode, bool create,
+	attr_cookie** _cookie)
+{
+	status_t status = CheckAccess(name, openMode);
+	if (status != B_OK)
 		return status;
 
 	attr_cookie* cookie = new(std::nothrow) attr_cookie;
 	if (cookie == NULL)
-		RETURN_ERROR(B_NO_MEMORY);
+		return B_NO_MEMORY;
 	ObjectDeleter<attr_cookie> cookieDeleter(cookie);
 
-	// initialize the cookie
-	strlcpy(cookie->name, fName, B_ATTR_NAME_LENGTH);
-	cookie->open_mode = openMode;
-	cookie->create = false;
+	Transaction transaction;
+	for (;;) {
+		fLocker.Lock();
+		status = Get(name);
+		if (status != B_OK) {
+			if (!create || status != B_ENTRY_NOT_FOUND)
+				return status;
+			break;
+		}
+		if (create && (openMode & O_EXCL) != 0)
+			return B_FILE_EXISTS;
+		if (!create)
+			type = fSmall != NULL ? fSmall->Type() : fAttribute->Type();
 
-	// Should we truncate the attribute?
-	if ((openMode & O_TRUNC) != 0) {
-		status = _Truncate(openMode);
+		// fs_write_attr() replaces inline contents in its write transaction.
+		if ((openMode & O_TRUNC) == 0 || (fSmall != NULL
+				&& ((openMode & O_REPLACE_ATTRIBUTE) != 0 || fSmall->DataSize() == 0))) {
+			break;
+		}
+		if (fInode->GetVolume()->IsReadOnly())
+			return B_READ_ONLY_DEVICE;
+		if (transaction.IsStarted()) {
+			status = _Truncate(transaction);
+			if (status != B_OK)
+				return status;
+			break;
+		}
+
+		// Start the transaction before locking the inode, then look again.
+		Put();
+		fLocker.Unlock();
+		status = transaction.Start(fInode->GetVolume(), fInode->BlockNumber());
 		if (status != B_OK)
 			return status;
 	}
 
+	status = transaction.Done();
+	if (status != B_OK)
+		return status;
+
+	strlcpy(cookie->name, name, sizeof(cookie->name));
+	cookie->type = type;
+	cookie->create = create;
+	cookie->unlinked = NULL;
+	cookie->next = fInode->fOpenAttributes;
+	fInode->fOpenAttributes = cookie;
 	*_cookie = cookieDeleter.Detach();
 	return B_OK;
 }
 
 
-status_t
-Attribute::Stat(struct stat& stat)
+/*static*/ void
+Attribute::FreeCookie(Inode* inode, attr_cookie* cookie)
 {
-	if (fSmall == NULL && fAttribute == NULL)
-		return B_NO_INIT;
+	MutexLocker locker(inode->fAttributeLock);
+	attr_cookie** link = &inode->fOpenAttributes;
+	while (*link != cookie)
+		link = &(*link)->next;
+	*link = cookie->next;
+
+	UnlinkedAttribute* unlinked = cookie->unlinked;
+	bool last = unlinked != NULL && --unlinked->references == 0;
+	locker.Unlock();
+	if (last)
+		delete unlinked;
+	delete cookie;
+}
+
+
+status_t
+Attribute::Remove(Transaction& transaction, const char* name)
+{
+	fLocker.Lock();
+	attr_cookie* first = fInode->fOpenAttributes;
+	while (first != NULL
+		&& (first->unlinked != NULL || strcmp(first->name, name) != 0)) {
+		first = first->next;
+	}
+
+	UnlinkedAttribute* unlinked = NULL;
+	ObjectDeleter<UnlinkedAttribute> deleter;
+	if (first != NULL) {
+		status_t status = Get(name);
+		if (status != B_OK)
+			return status;
+		unlinked = new(std::nothrow) UnlinkedAttribute;
+		if (unlinked == NULL)
+			return B_NO_MEMORY;
+		deleter.SetTo(unlinked);
+		if (fSmall != NULL) {
+			unlinked->small = (small_data*)malloc(fSmall->Size());
+			if (unlinked->small == NULL)
+				return B_NO_MEMORY;
+			memcpy(unlinked->small, fSmall, fSmall->Size());
+			Put();
+		} else {
+			unlinked->file = fAttribute;
+			fAttribute = NULL;
+		}
+	}
+
+	status_t status = fInode->RemoveAttribute(transaction, name);
+	if (status == B_OK)
+		status = transaction.Done();
+	if (status != B_OK || first == NULL)
+		return status;
+
+	for (attr_cookie* cookie = first; cookie != NULL; cookie = cookie->next) {
+		if (cookie->unlinked == NULL && strcmp(cookie->name, name) == 0) {
+			cookie->unlinked = unlinked;
+			unlinked->references++;
+		}
+	}
+	deleter.Detach();
+	return B_OK;
+}
+
+
+status_t
+Attribute::Stat(attr_cookie* cookie, struct stat& stat)
+{
+	status_t status = _Get(cookie);
+	if (status != B_OK)
+		return status;
 
 	if (fSmall != NULL) {
 		fill_stat_buffer(fInode, stat);
@@ -210,11 +362,20 @@ Attribute::Stat(struct stat& stat)
 status_t
 Attribute::Read(attr_cookie* cookie, off_t pos, uint8* buffer, size_t* _length)
 {
-	if (fSmall == NULL && fAttribute == NULL)
-		return B_NO_INIT;
+	status_t status = _Get(cookie);
+	if (status != B_OK)
+		return status;
 
-	// TODO: move small_data logic from Inode::ReadAttribute() over to here!
-	return fInode->ReadAttribute(cookie->name, 0, pos, buffer, _length);
+	if (pos < 0)
+		pos = 0;
+	if (fAttribute != NULL)
+		return fAttribute->ReadAt(pos, buffer, _length);
+	if (pos >= fSmall->DataSize()) {
+		*_length = 0;
+		return B_OK;
+	}
+	*_length = min_c(*_length, (size_t)(fSmall->DataSize() - pos));
+	return user_memcpy(buffer, fSmall->Data() + pos, *_length);
 }
 
 
@@ -222,8 +383,18 @@ status_t
 Attribute::Write(Transaction& transaction, attr_cookie* cookie, off_t pos,
 	const uint8* buffer, size_t* _length, bool* _created)
 {
-	if (!cookie->create && fSmall == NULL && fAttribute == NULL)
-		return B_NO_INIT;
+	status_t status = _Get(cookie, &transaction);
+	if (status != B_OK && !(cookie->create && status == B_ENTRY_NOT_FOUND))
+		return status;
+
+	if (fUnlinked != NULL) {
+		if (fUnlinked->file == NULL) {
+			status = fUnlinked->MakeFile(fInode->GetVolume());
+			if (status != B_OK)
+				return status;
+		}
+		return fUnlinked->file->WriteAt(transaction, pos, buffer, _length);
+	}
 
 	return fInode->WriteAttribute(transaction, cookie->name, cookie->type,
 		pos, buffer, _length, _created);
@@ -231,46 +402,19 @@ Attribute::Write(Transaction& transaction, attr_cookie* cookie, off_t pos,
 
 
 status_t
-Attribute::_Truncate(int openMode)
+Attribute::_Truncate(Transaction& transaction)
 {
-	if (fInode->GetVolume()->IsReadOnly())
-		return B_READ_ONLY_DEVICE;
-
 	if (fSmall != NULL) {
-		// fs_write_attr() goes on with a write at the start, which replaces
-		// what is in the small_data section in a single transaction
-		if ((openMode & O_REPLACE_ATTRIBUTE) != 0 || fSmall->DataSize() == 0)
-			return B_OK;
-
-		// (the transaction must be started before anything is locked)
 		const uint32 type = fSmall->Type();
 		Put();
-
-		Transaction transaction(fInode->GetVolume(), fInode->BlockNumber());
-
 		size_t length = 0;
-		status_t status = fInode->WriteAttribute(transaction, fName, type, 0,
+		return fInode->WriteAttribute(transaction, fName, type, 0,
 			(const uint8*)"", &length, NULL);
-		if (status == B_OK)
-			status = transaction.Done();
-		return status;
 	}
 
-	if (fAttribute != NULL) {
-		Transaction transaction(fAttribute->GetVolume(),
-			fAttribute->BlockNumber());
-		fAttribute->WriteLockInTransaction(transaction);
-
-		status_t status = fAttribute->SetFileSize(transaction, 0);
-		if (status >= B_OK)
-			status = fAttribute->WriteBack(transaction);
-
-		if (status < B_OK)
-			return status;
-
-		return transaction.Done();
-	}
-
-	return B_OK;
+	fAttribute->WriteLockInTransaction(transaction);
+	status_t status = fAttribute->SetFileSize(transaction, 0);
+	if (status == B_OK)
+		status = fAttribute->WriteBack(transaction);
+	return status;
 }
-

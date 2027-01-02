@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <TypeConstants.h>
@@ -201,6 +202,63 @@ test_truncate(size_t size)
 }
 
 
+// Two independent opens keep the same attribute across removal, even if a
+// new attribute by that name has been created and removed in the meantime.
+static void
+test_unlink(size_t size)
+{
+	const char* name = "test:unlink";
+	memset(sModel, 'x', size);
+	if (fs_write_attr(sFile, name, B_RAW_TYPE, 0, sModel, size) != (ssize_t)size) {
+		sErrors++;
+		return;
+	}
+
+	int reader = fs_fopen_attr(sFile, name, B_RAW_TYPE, O_RDONLY);
+	int writer = fs_fopen_attr(sFile, name, B_RAW_TYPE, O_RDWR);
+	struct stat st;
+	attr_info info;
+	if (reader < 0 || writer < 0 || fs_remove_attr(sFile, name) != 0
+		|| fs_stat_attr(sFile, name, &info) == 0
+		|| fstat(reader, &st) != 0 || st.st_size != (off_t)size
+		|| pread(reader, sBuffer, size, 0) != (ssize_t)size
+		|| memcmp(sBuffer, sModel, size) != 0) {
+		printf("  cannot read removed attribute of %zu bytes\n", size);
+		sErrors++;
+	} else {
+		for (int i = 0; i < 2; i++) {
+			if (fs_write_attr(sFile, name, B_RAW_TYPE, 0, "new", 3) != 3
+				|| pwrite(writer, "y", 1, size - 1) != 1
+				|| pwrite(writer, "z", 1, size + 8192) != 1) {
+				printf("  cannot write removed attribute of %zu bytes\n", size);
+				sErrors++;
+				break;
+			}
+			expect(name, "recreated attribute", "new", 3);
+			fs_remove_attr(sFile, name);
+		}
+		close(writer);
+		writer = -1;
+		memset(sModel, 'x', size);
+		sModel[size - 1] = 'y';
+		memset(sModel + size, 0, 8192);
+		sModel[size + 8192] = 'z';
+		size += 8193;
+		if (fstat(reader, &st) != 0 || st.st_size != (off_t)size
+			|| pread(reader, sBuffer, size, 0) != (ssize_t)size
+			|| memcmp(sBuffer, sModel, size) != 0
+			|| fs_stat_attr(sFile, name, &info) == 0) {
+			printf("  open attributes lost shared data after removal\n");
+			sErrors++;
+		}
+	}
+	if (reader >= 0)
+		close(reader);
+	if (writer >= 0)
+		close(writer);
+}
+
+
 int
 main(int argc, char** argv)
 {
@@ -228,6 +286,8 @@ main(int argc, char** argv)
 	test_truncate(30);
 	test_truncate(700);
 	test_truncate(20000);
+	test_unlink(30);
+	test_unlink(20000);
 
 	for (int i = 0; i < rounds; i++) {
 		size_t piece = 1 + rand() % 6000;

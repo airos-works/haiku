@@ -23,6 +23,7 @@ class NodeGetter;
 class Transaction;
 class BlockRunBuffer;
 struct indirect_runs;
+struct attr_cookie;
 
 
 /*!	Where Inode::FindBlockRun() found the last run of the indirect range, so
@@ -48,6 +49,7 @@ struct indirect_run_position {
 
 
 class Inode : public TransactionListener {
+	friend class Attribute;
 	typedef DoublyLinkedListLink<Inode> Link;
 
 public:
@@ -342,7 +344,8 @@ private:
 			Volume*				fVolume;
 			ino_t				fID;
 			BPlusTree*			fTree;
-			Inode*				fAttributes;
+			attr_cookie*		fOpenAttributes;
+			mutex				fAttributeLock;
 			void*				fCache;
 			void*				fMap;
 			int32				fOpenCount;

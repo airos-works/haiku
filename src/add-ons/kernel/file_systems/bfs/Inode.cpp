@@ -520,7 +520,7 @@ Inode::Inode(Volume* volume, ino_t id)
 	fVolume(volume),
 	fID(id),
 	fTree(NULL),
-	fAttributes(NULL),
+	fOpenAttributes(NULL),
 	fCache(NULL),
 	fMap(NULL),
 	fOpenCount(0),
@@ -532,6 +532,7 @@ Inode::Inode(Volume* volume, ino_t id)
 	rw_lock_init(&fLock, "bfs inode");
 	rw_lock_init(&fGapLock, "bfs inode gap");
 	fFillStart = kNotFilling;
+	mutex_init(&fAttributeLock, "bfs open attributes");
 	recursive_lock_init(&fSmallDataLock, "bfs inode small data");
 
 	if (UpdateNodeFromDisk() != B_OK) {
@@ -558,7 +559,7 @@ Inode::Inode(Volume* volume, Transaction& transaction, ino_t id, mode_t mode,
 	fVolume(volume),
 	fID(id),
 	fTree(NULL),
-	fAttributes(NULL),
+	fOpenAttributes(NULL),
 	fCache(NULL),
 	fMap(NULL),
 	fOpenCount(0),
@@ -570,6 +571,7 @@ Inode::Inode(Volume* volume, Transaction& transaction, ino_t id, mode_t mode,
 	rw_lock_init(&fLock, "bfs inode");
 	rw_lock_init(&fGapLock, "bfs inode gap");
 	fFillStart = kNotFilling;
+	mutex_init(&fAttributeLock, "bfs open attributes");
 	recursive_lock_init(&fSmallDataLock, "bfs inode small data");
 
 	NodeGetter node(volume);
@@ -613,6 +615,7 @@ Inode::~Inode()
 
 	rw_lock_destroy(&fLock);
 	rw_lock_destroy(&fGapLock);
+	mutex_destroy(&fAttributeLock);
 	recursive_lock_destroy(&fSmallDataLock);
 }
 

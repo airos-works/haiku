@@ -7,7 +7,6 @@
 //! superblock, mounting, etc.
 
 
-#include "Attribute.h"
 #include "CheckVisitor.h"
 #include "Debug.h"
 #include "file_systems/DeviceOpener.h"
@@ -528,24 +527,17 @@ Volume::CreateIndicesRoot(Transaction& transaction)
 status_t
 Volume::CreateVolumeID(Transaction& transaction)
 {
-	Attribute attr(fRootNode);
-	status_t status;
-	attr_cookie* cookie;
-	status = attr.Create("be:volume_id", B_UINT64_TYPE, O_RDWR, &cookie);
-	if (status == B_OK) {
-		static bool seeded = false;
-		if (!seeded) {
-			// seed the random number generator for the be:volume_id attribute.
-			srand(time(NULL));
-			seeded = true;
-		}
-		uint64_t id;
-		size_t length = sizeof(id);
-		id = ((uint64_t)rand() << 32) | rand();
-		attr.Write(transaction, cookie, 0, (uint8_t *)&id, &length, NULL);
-		delete cookie;
+	// Formatting has no open descriptor to register.
+	static bool seeded = false;
+	if (!seeded) {
+		srand(time(NULL));
+		seeded = true;
 	}
-	return status;
+
+	uint64_t id = ((uint64_t)rand() << 32) | rand();
+	size_t length = sizeof(id);
+	return fRootNode->WriteAttribute(transaction, "be:volume_id", B_UINT64_TYPE,
+		0, (const uint8*)&id, &length, NULL);
 }
 
 
