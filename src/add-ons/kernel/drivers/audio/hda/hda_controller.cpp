@@ -378,6 +378,22 @@ next_corb(hda_controller* controller)
 }
 
 
+// Account for alignment padding at the end of each DMA buffer.
+static uint32
+stream_frame_position(hda_stream* stream, uint32 linkBytePosition)
+{
+	uint32 linkFramePosition = 0;
+	while (linkBytePosition >= stream->buffer_size) {
+		linkFramePosition += stream->buffer_length;
+		linkBytePosition -= stream->buffer_size;
+	}
+	linkFramePosition += std::min(
+		linkBytePosition / (stream->num_channels * stream->sample_size),
+		stream->buffer_length);
+	return linkFramePosition;
+}
+
+
 /*! Called with interrupts off.
 	Returns \c true, if the scheduler shall be invoked.
 */
@@ -434,15 +450,7 @@ stream_handle_interrupt(hda_controller* controller, hda_stream* stream,
 	uint32 linkBytePosition = stream->Read32(HDAC_STREAM_POSITION);
 	bigtime_t now = system_time();
 
-	// compute the frame position for the byte position
-	uint32 linkFramePosition = 0;
-	while (linkBytePosition >= stream->buffer_size) {
-		linkFramePosition += stream->buffer_length;
-		linkBytePosition -= stream->buffer_size;
-	}
-	linkFramePosition += std::min(
-		linkBytePosition / (stream->num_channels * stream->sample_size),
-		stream->buffer_length);
+	uint32 linkFramePosition = stream_frame_position(stream, linkBytePosition);
 
 	// compute the number of frames processed since the previous interrupt
 	int32 framesProcessed = (int32)linkFramePosition
@@ -1006,8 +1014,21 @@ hda_stream_start(hda_controller* controller, hda_stream* stream)
 	MutexLocker locker(controller->stream_lock);
 	dprintf("hda_stream_start() offset %" B_PRIx32 "\n", stream->offset);
 
+	// Drain an in-flight interrupt from the previous run. Stopping a stream
+	// pauses the ring in place. Count only new frames after capture resumes,
+	// so a partial buffer from the previous recording is never delivered.
+	cpu_status state = disable_interrupts();
+	acquire_spinlock(&controller->interrupt_lock);
+	acquire_spinlock(&stream->lock);
 	stream->frames_count = 0;
 	stream->last_link_frame_position = 0;
+	if (stream->type == STREAM_RECORD) {
+		stream->last_link_frame_position = stream_frame_position(stream,
+			stream->Read32(HDAC_STREAM_POSITION));
+	}
+	release_spinlock(&stream->lock);
+	release_spinlock(&controller->interrupt_lock);
+	restore_interrupts(state);
 
 	// A completion from the previous run can still be pending. If the
 	// interrupt arrives after running is set, it would wake buffer_exchange()

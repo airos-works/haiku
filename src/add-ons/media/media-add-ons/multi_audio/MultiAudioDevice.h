@@ -31,7 +31,7 @@ public:
 	const multi_mix_control_info& MixControlInfo() const
 							{ return fMixControlInfo; }
 
-	status_t			BufferExchange(multi_buffer_info* bufferInfo);
+	status_t			BufferExchange(multi_buffer_info* bufferInfo, bool record);
 	status_t			SetMix(multi_mix_value_info* mixValueInfo);
 	status_t			GetMix(multi_mix_value_info* mixValueInfo);
 

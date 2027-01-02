@@ -228,9 +228,10 @@ get_buffers(int device, multi_buffer_list* list)
 
 
 status_t
-buffer_exchange(int device, multi_buffer_info* info)
+buffer_exchange(int device, multi_buffer_info* info, bool playbackOnly)
 {
-	return call_driver(device, B_MULTI_BUFFER_EXCHANGE, info);
+	return call_driver(device, playbackOnly
+		? B_MULTI_BUFFER_EXCHANGE_PLAYBACK : B_MULTI_BUFFER_EXCHANGE, info);
 }
 
 

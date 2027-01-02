@@ -46,9 +46,11 @@ MultiAudioDevice::InitCheck() const
 
 
 status_t
-MultiAudioDevice::BufferExchange(multi_buffer_info *info)
+MultiAudioDevice::BufferExchange(multi_buffer_info* info, bool record)
 {
-	return buffer_exchange(fDevice, info);
+	bool playbackOnly = !record
+		&& (fDescription.interface_flags & B_MULTI_INTERFACE_PLAYBACK_ONLY) != 0;
+	return buffer_exchange(fDevice, info, playbackOnly);
 }
 
 

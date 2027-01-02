@@ -276,6 +276,56 @@ do_channels(int argc, char** argv)
 }
 
 
+static bool
+test_capture_switch(const multi_buffer_list& buffers)
+{
+	if ((sDescription.interface_flags & B_MULTI_INTERFACE_PLAYBACK_ONLY) == 0
+		|| buffers.return_record_buffers == 0) {
+		printf("Device does not support switching capture.\n");
+		return false;
+	}
+
+	multi_buffer_info info = {};
+	info.info_size = sizeof(info);
+	for (int phase = 0; phase < 5; phase++) {
+		bool record = phase % 2 != 0;
+		uint32 op = record ? B_MULTI_BUFFER_EXCHANGE
+			: B_MULTI_BUFFER_EXCHANGE_PLAYBACK;
+		bigtime_t start = system_time();
+		bigtime_t played = info.played_frames_count;
+		bigtime_t recorded = 0;
+		do {
+			if (ioctl(sDevice, op, &info, sizeof(info)) < B_OK) {
+				printf("Exchange failed (%s)\n", strerror(errno));
+				return false;
+			}
+			if (info.played_frames_count < played)
+				return false;
+			if (info.record_buffer_cycle >= 0) {
+				if (!record
+					|| info.record_buffer_cycle >= buffers.return_record_buffers
+					|| info.recorded_real_time < start
+					|| info.recorded_real_time > system_time()
+					|| info.recorded_frames_count < recorded
+					|| info.recorded_frames_count < buffers.return_record_buffer_size) {
+					return false;
+				}
+				recorded = info.recorded_frames_count;
+			} else if (info.recorded_real_time != 0
+				|| info.recorded_frames_count != 0) {
+				return false;
+			}
+		} while (system_time() - start < 500000);
+
+		printf("phase %d played %" B_PRIdBIGTIME " recorded %" B_PRIdBIGTIME "\n",
+			phase, info.played_frames_count, recorded);
+		if (info.played_frames_count <= played || (record && recorded == 0))
+			return false;
+	}
+	return true;
+}
+
+
 static void
 do_play(int argc, char** argv)
 {
@@ -342,6 +392,14 @@ do_play(int argc, char** argv)
 	if (ioctl(sDevice, B_MULTI_GET_BUFFERS, &bufferList,
 			sizeof(multi_buffer_list)) < B_OK) {
 		printf("Getting buffers failed: %s\n", strerror(errno));
+		return;
+	}
+
+	if (argc == 2 && strcmp(argv[1], "switch") == 0) {
+		bool passed = test_capture_switch(bufferList);
+		if (ioctl(sDevice, B_MULTI_BUFFER_FORCE_STOP, NULL, 0) < B_OK)
+			passed = false;
+		printf("Capture switch %s\n", passed ? "PASS" : "FAIL");
 		return;
 	}
 
@@ -474,7 +532,7 @@ static cmd_entry sBuiltinCommands[] = {
 	{"format", do_format, "Set sample format"},
 	{"desc", do_desc, "Shows description"},
 	{"channels", do_channels, "Shows enabled/disabled channels"},
-	{"play", do_play, "Plays a tone"},
+	{"play", do_play, "Plays a tone, or 'play switch' to test capture"},
 	{"help", do_help, "prints this help text"},
 	{"quit", NULL, "exits the application"},
 	{NULL, NULL, NULL},

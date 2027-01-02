@@ -1036,7 +1036,6 @@ MultiAudioNode::Connect(status_t error, const media_source& source,
 	channel->fOutput.destination = destination;
 	channel->fOutput.format = format;
 	strlcpy(name, channel->fOutput.name, B_MEDIA_NAME_LENGTH);
-	fActiveOutputs++;
 	// A new connection delivers buffers (B_CONNECT_MUTED is a TODO of the
 	// roster; a consumer that wants it quiet calls SetOutputEnabled(false)).
 	// The flag is the output's, not the connection's: BMediaRecorder::Stop()
@@ -1075,6 +1074,8 @@ MultiAudioNode::Connect(status_t error, const media_source& source,
 		BAutolock locker(fBufferLock);
 		if (channel->fBufferGroup == NULL)
 			_AllocateBuffers(*channel);
+		channel->fOldBufferCycle = -1;
+		fActiveOutputs++;
 	}
 
 	_StartOutputThreadIfNeeded();
@@ -1874,7 +1875,7 @@ int32
 MultiAudioNode::_OutputThread()
 {
 	CALLED();
-	multi_buffer_info bufferInfo;
+	multi_buffer_info bufferInfo = {};
 	bufferInfo.info_size = sizeof(multi_buffer_info);
 	bufferInfo.playback_buffer_cycle = 0;
 	bufferInfo.record_buffer_cycle = 0;
@@ -1891,7 +1892,8 @@ MultiAudioNode::_OutputThread()
 			// make sure the buffers don't change while we're playing with them
 
 		// send buffer
-		if (fDevice->BufferExchange(&bufferInfo) != B_OK) {
+		// The node's outputs are consumers of the device's input stream.
+		if (fDevice->BufferExchange(&bufferInfo, fActiveOutputs > 0) != B_OK) {
 			// An unplugged device fails at once: do not spin until the
 			// node is destroyed.
 			locker.Unlock();

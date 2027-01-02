@@ -284,6 +284,8 @@ get_description(hda_audio_group* audioGroup, multi_description* data)
 	data->timecode_sources = 0;
 	data->interface_flags
 		= B_MULTI_INTERFACE_PLAYBACK | B_MULTI_INTERFACE_RECORD;
+	if (audioGroup->record_stream != NULL && audioGroup->playback_stream != NULL)
+		data->interface_flags |= B_MULTI_INTERFACE_PLAYBACK_ONLY;
 	data->start_latency = 30000;
 
 	strcpy(data->control_panel, "");
@@ -1500,7 +1502,8 @@ get_buffers(hda_audio_group* audioGroup, multi_buffer_list* data)
 
 /*! playback_buffer_cycle is the buffer we want to have played */
 static status_t
-buffer_exchange(hda_audio_group* audioGroup, multi_buffer_info* data)
+buffer_exchange(hda_audio_group* audioGroup, multi_buffer_info* data,
+	bool record = true)
 {
 	cpu_status status;
 	status_t err;
@@ -1512,6 +1515,19 @@ buffer_exchange(hda_audio_group* audioGroup, multi_buffer_info* data)
 	if (audioGroup->playback_stream->buffer_area < 0
 		|| audioGroup->playback_stream->buffer_descriptors_area < 0)
 		return B_NO_INIT;
+
+	hda_stream* input = audioGroup->record_stream;
+	if (record && input != NULL && (input->buffer_area < 0
+		|| input->buffer_descriptors_area < 0 || input->buffer_size == 0)) {
+		return B_NO_INIT;
+	}
+
+#ifdef __HAIKU__
+	if (user_memcpy(&buffer_info, data, sizeof(buffer_info)) < B_OK)
+		return B_BAD_ADDRESS;
+#else
+	memcpy(&buffer_info, data, sizeof(buffer_info));
+#endif
 
 	// A force-stop may arrive on another thread. Serialize the start
 	// (including the display power reference), never the wait for DMA.
@@ -1535,18 +1551,20 @@ buffer_exchange(hda_audio_group* audioGroup, multi_buffer_info* data)
 		hda_codec_stream_running(audioGroup->codec,
 			audioGroup->playback_stream);
 	}
-	if (audioGroup->record_stream && !audioGroup->record_stream->running) {
-		hda_codec_stream_started(audioGroup->codec, audioGroup->record_stream);
-		hda_stream_start(audioGroup->codec->controller,
-			audioGroup->record_stream);
-	}
 
-#ifdef __HAIKU__
-	if (user_memcpy(&buffer_info, data, sizeof(buffer_info)) < B_OK)
-		return B_BAD_ADDRESS;
-#else
-	memcpy(&buffer_info, data, sizeof(buffer_info));
-#endif
+	if (input != NULL && record && !input->running) {
+		hda_codec_stream_started(audioGroup->codec, input);
+		err = hda_stream_start(audioGroup->codec->controller, input);
+		if (err != B_OK) {
+			hda_codec_stream_stopped(audioGroup->codec, input);
+			return err;
+		}
+	} else if (input != NULL && !record && input->running) {
+		err = hda_stream_stop(audioGroup->codec->controller, input);
+		if (err != B_OK)
+			return err;
+		hda_codec_stream_stopped(audioGroup->codec, input);
+	}
 
 	/* do playback */
 	// A buffer interrupt is due every buffer period. When none arrives in
@@ -1591,15 +1609,20 @@ buffer_exchange(hda_audio_group* audioGroup, multi_buffer_info* data)
 
 	release_spinlock(&audioGroup->playback_stream->lock);
 
-	if (audioGroup->record_stream) {
-		acquire_spinlock(&audioGroup->record_stream->lock);
-		buffer_info.record_buffer_cycle
-			= (audioGroup->record_stream->buffer_cycle - 1)
-				% audioGroup->record_stream->num_buffers;
-		buffer_info.recorded_real_time = audioGroup->record_stream->real_time;
-		buffer_info.recorded_frames_count
-			= audioGroup->record_stream->frames_count;
-		release_spinlock(&audioGroup->record_stream->lock);
+	buffer_info.record_buffer_cycle = -1;
+	buffer_info.recorded_real_time = 0;
+	buffer_info.recorded_frames_count = 0;
+	if (record && input != NULL) {
+		acquire_spinlock(&input->lock);
+		// Both interrupts signal the same semaphore. A playback interrupt
+		// can arrive before a full input buffer has been captured.
+		if (input->frames_count >= input->buffer_length) {
+			buffer_info.record_buffer_cycle
+				= (input->buffer_cycle + input->num_buffers - 1) % input->num_buffers;
+			buffer_info.recorded_real_time = input->real_time;
+			buffer_info.recorded_frames_count = input->frames_count;
+		}
+		release_spinlock(&input->lock);
 	}
 
 	restore_interrupts(status);
@@ -1678,6 +1701,12 @@ multi_audio_control(void* cookie, uint32 op, void* arg, size_t len)
 		return ENODEV;
 
 	audioGroup = codec->audio_groups[0];
+
+	if (op == B_MULTI_BUFFER_EXCHANGE_PLAYBACK) {
+		if (len < sizeof(multi_buffer_info))
+			return B_BAD_VALUE;
+		return buffer_exchange(audioGroup, (multi_buffer_info*)arg, false);
+	}
 
 	return multi_audio_control_generic(audioGroup, op, arg, len);
 }

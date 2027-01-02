@@ -65,7 +65,11 @@ enum {
 	/* multi_mode_list */
 	B_MULTI_LIST_MODES,				/* get a list of possible modes (multi_mode_list * arg) */
 	B_MULTI_GET_MODE,				/* get the current mode (int32 * arg) */
-	B_MULTI_SET_MODE				/* set a new mode (int32 * arg) */
+	B_MULTI_SET_MODE,				/* set a new mode (int32 * arg) */
+	/* multi_buffer_info, only with B_MULTI_INTERFACE_PLAYBACK_ONLY.
+	   Exchange playback buffers without capture. Use B_MULTI_BUFFER_EXCHANGE
+	   to start capture again without interrupting playback. */
+	B_MULTI_BUFFER_EXCHANGE_PLAYBACK
 };
 
 /* sample rate values */
@@ -143,6 +147,7 @@ enum {
 #define B_MULTI_INTERFACE_RECORD 0x2
 #define B_MULTI_INTERFACE_TRANSPORT 0x4
 #define B_MULTI_INTERFACE_TIMECODE 0x8
+#define B_MULTI_INTERFACE_PLAYBACK_ONLY 0x10
 /* "Soft" buffers means you can change the pointer values and the driver will still be happy. */
 #define B_MULTI_INTERFACE_SOFT_PLAY_BUFFERS 0x10000
 #define B_MULTI_INTERFACE_SOFT_REC_BUFFERS 0x20000
