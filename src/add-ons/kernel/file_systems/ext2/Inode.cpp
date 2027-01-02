@@ -355,7 +355,7 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 	const off_t end = pos + (off_t)length;
 	const bool filling = end > oldSize;
 
-	status = CheckWritable(min_c(pos, oldSize), min_c(end, oldSize));
+	status = PrepareWrite(transaction, min_c(pos, oldSize), min_c(end, oldSize));
 	if (status != B_OK) {
 		*_length = 0;
 		writeLocker.Unlock();
@@ -414,37 +414,105 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 }
 
 
-/*!	Whether all blocks of the file from the one with \a start to the one before
-	\a end can be written to. A block that is missing, or was allocated, but never
-	written, cannot: we don't add blocks in the middle of a file.
-	If \a start is the end of the file, this checks its last block, which gets
-	zeros or data, too, when the file gets longer.
+/*!	Prepare the part of a write within the old file. When growing a file,
+	also cover its last partial block. Resize() handles all later blocks.
+	The caller holds the inode write lock and the journal lock.
 */
 status_t
-Inode::CheckWritable(off_t start, off_t end)
+Inode::PrepareWrite(Transaction& transaction, off_t start, off_t end)
 {
 	const off_t blockSize = fVolume->BlockSize();
 	start -= start % blockSize;
 	end = min_c(end, Size());
 
+	off_t added = 0;
+	bool changed = false;
 	while (start < end) {
 		fsblock_t block;
-		uint32 count = 1;
+		uint32 count;
 		status_t status = FindBlock(start, block, &count);
 		if (status != B_OK)
 			return status;
 		if (count == 0)
 			return B_BAD_DATA;
-		if (block == 0) {
-			// TODO: allocate it
-			ERROR("inode %" B_PRIdINO " has a hole at %" B_PRIdOFF ", writing "
-				"there is not supported\n", fID, start);
-			return B_UNSUPPORTED;
+		if (block != 0) {
+			start += count * blockSize;
+			continue;
 		}
 
+		const off_t first = start / blockSize;
+		count = min_c(count, (end - start - 1) / blockSize + 1);
+		if (first + count > UINT32_MAX)
+			return B_FILE_TOO_LARGE;
+
+		off_t used;
+		if ((Flags() & EXT2_INODE_EXTENTS) != 0) {
+			ExtentStream stream(fVolume, this, &fNode.extent_stream, Size());
+			status = stream.FillHole(transaction, first, count, used);
+		} else {
+			// The direct and indirect allocator starts at the supplied
+			// size. Stop before the next existing block.
+			DataStream stream(fVolume, &fNode.stream, start);
+			used = first + count;
+			status = stream.Enlarge(transaction, used);
+		}
+		if (status != B_OK)
+			return status;
+		if (count == 0)
+			return B_BAD_DATA;
+		added += used;
+
+		// The first read into the file cache may cover more than the
+		// write, even with no reader around. Initialize the blocks before
+		// making the new mapping visible, including on a short write.
+		status = _ZeroBlocks(start, count);
+		if (status != B_OK)
+			return status;
+		if (!changed) {
+			file_map_invalidate(Map(), start, Size() - start);
+			changed = true;
+		}
 		start += count * blockSize;
 	}
 
+	if (!changed)
+		return B_OK;
+	status_t status = _SetNumBlocks(NumBlocks() + added * (blockSize / 512));
+	if (status != B_OK)
+		return status;
+	return WriteBack(transaction);
+}
+
+
+status_t
+Inode::_ZeroBlocks(off_t pos, uint32 count)
+{
+	const uint32 blockSize = fVolume->BlockSize();
+	const uint32 batch = min_c(count, max_c(1, 65536 / blockSize));
+	void* zeros = calloc(batch, blockSize);
+	if (zeros == NULL)
+		return B_NO_MEMORY;
+	MemoryDeleter deleter(zeros);
+
+	while (count > 0) {
+		fsblock_t block;
+		uint32 run;
+		status_t status = FindBlock(pos, block, &run);
+		if (status != B_OK)
+			return status;
+		run = min_c(run, min_c(batch, count));
+		if (block == 0 || run == 0 || block >= fVolume->NumBlocks()
+			|| run > fVolume->NumBlocks() - block) {
+			return B_BAD_DATA;
+		}
+		ssize_t bytes = run * blockSize;
+		ssize_t written = write_pos(fVolume->Device(), block * blockSize,
+			zeros, bytes);
+		if (written != bytes)
+			return written < 0 ? written : B_IO_ERROR;
+		pos += bytes;
+		count -= run;
+	}
 	return B_OK;
 }
 
@@ -1020,6 +1088,9 @@ void
 Inode::TransactionDone(bool success)
 {
 	if (!success) {
+		// The file cache may have looked up blocks since a hole was filled.
+		file_map_invalidate(Map(), 0, Size());
+
 		// Revert any changes to the inode
 		if (UpdateNodeFromDisk() != B_OK) {
 			// An inode that was just created may never have been used before,

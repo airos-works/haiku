@@ -712,7 +712,7 @@ ext2_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 		const bool fill = stat->st_size > oldSize
 			&& (mask & B_STAT_SIZE_INSECURE) == 0;
 		if (fill) {
-			status_t status = inode->CheckWritable(oldSize, oldSize);
+			status_t status = inode->PrepareWrite(transaction, oldSize, oldSize);
 			if (status != B_OK)
 				return status;
 			inode->StartFilling(oldSize);

@@ -9,6 +9,7 @@
 
 #include "ExtentStream.h"
 
+#include <AutoDeleter.h>
 #include <string.h>
 
 #include "CachedBlock.h"
@@ -147,6 +148,191 @@ ExtentStream::FindBlock(off_t offset, fsblock_t& block, uint32 *_count)
 	TRACE("FindBlock(offset %" B_PRIdOFF "): %" B_PRIu64 " %" B_PRIu32
 		"\n", offset, block, _count != NULL ? *_count : 1);
 
+	return B_OK;
+}
+
+
+/*!	Insert one run into a hole, or convert part of an unwritten extent.
+	FindBlock() has limited count to the next extent or index boundary.
+*/
+status_t
+ExtentStream::FillHole(Transaction& transaction, uint32 start, uint32& count,
+	off_t& added)
+{
+	if (_CheckHeader(fStream, false, -1) != B_OK
+		|| fStream->extent_header.MaxEntries() == 0) {
+		return B_BAD_DATA;
+	}
+
+	added = 0;
+	ext2_extent_index unused = {};
+	return _FillHole(transaction, fStream, start, count, added, unused);
+}
+
+
+status_t
+ExtentStream::_FillHole(Transaction& transaction, ext2_extent_stream* node,
+	uint32 start, uint32& count, off_t& added, ext2_extent_index& sibling)
+{
+	ext2_extent_header& header = node->extent_header;
+	uint16 n = header.NumEntries();
+	if (header.Depth() != 0) {
+		ext2_extent_index* indices = node->extent_index;
+		uint16 i = 0;
+		while (i + 1 < n && indices[i + 1].LogicalBlock() <= start)
+			i++;
+
+		CachedBlock cached(fVolume);
+		ext2_extent_stream* child = (ext2_extent_stream*)cached.SetToWritable(
+			transaction, indices[i].PhysicalBlock());
+		if (child == NULL)
+			return B_IO_ERROR;
+		if (_CheckHeader(child, true, header.Depth() - 1) != B_OK
+			|| !fInode->VerifyExtentChecksum(child)) {
+			return B_BAD_DATA;
+		}
+
+		ext2_extent_index right = {};
+		status_t status = _FillHole(transaction, child, start, count,
+			added, right);
+		if (status != B_OK)
+			return status;
+
+		// A hole can precede the first extent of the whole tree.
+		if (start < indices[i].LogicalBlock())
+			indices[i].SetLogicalBlock(start);
+		if (right.PhysicalBlock() != 0) {
+			return _Replace(transaction, node, i + 1, 0, &right, 1, added,
+				sibling);
+		}
+		fInode->SetExtentChecksum(node);
+		return B_OK;
+	}
+
+	ext2_extent_entry* entries = node->extent_entries;
+	uint16 i = 0;
+	while (i < n && entries[i].LogicalBlock() <= start)
+		i++;
+
+	ext2_extent_entry replacement[3] = {};
+	uint16 length = 0;
+	uint16 remove = 0;
+	if (i > 0
+		&& start - entries[i - 1].LogicalBlock() < entries[i - 1].Length()) {
+		// Reuse the existing blocks. The parts on either side must
+		// continue to read as zeros.
+		const ext2_extent_entry& old = entries[--i];
+		if (!old.IsUnwritten())
+			return B_BAD_DATA;
+		uint16 before = start - old.LogicalBlock();
+		if (before + count > old.Length())
+			return B_BAD_DATA;
+		if (before != 0) {
+			replacement[length] = old;
+			replacement[length++].SetLength(before, true);
+		}
+		replacement[length].SetLogicalBlock(start);
+		replacement[length].SetPhysicalBlock(old.PhysicalBlock() + before);
+		replacement[length++].SetLength(count);
+
+		uint16 after = old.Length() - before - count;
+		if (after != 0) {
+			replacement[length].SetLogicalBlock(start + count);
+			replacement[length].SetPhysicalBlock(
+				old.PhysicalBlock() + before + count);
+			replacement[length++].SetLength(after, true);
+		}
+		remove = 1;
+	} else {
+		uint32 group = 0;
+		uint32 allocated;
+		status_t status = fVolume->AllocateBlocks(transaction, 1,
+			min_c(count, EXT2_EXTENT_MAX_LENGTH), group, fAllocatedPos,
+			allocated);
+		if (status != B_OK)
+			return status;
+		count = allocated;
+		added += allocated;
+		replacement[0].SetLogicalBlock(start);
+		replacement[0].SetPhysicalBlock(fAllocatedPos);
+		replacement[0].SetLength(count);
+		length = 1;
+	}
+	return _Replace(transaction, node, i, remove, replacement, length, added,
+		sibling);
+}
+
+
+/*!	Leaf and index records are both 12 bytes and start with the logical
+	block number. A split returns the new right-hand index to the caller.
+	The inline root can always fit in one external block when it grows.
+*/
+status_t
+ExtentStream::_Replace(Transaction& transaction, ext2_extent_stream* node,
+	uint16 index, uint16 remove, const void* records, uint16 length,
+	off_t& added, ext2_extent_index& sibling)
+{
+	ext2_extent_header& header = node->extent_header;
+	const uint16 total = header.NumEntries() - remove + length;
+	const size_t size = sizeof(ext2_extent_entry);
+	const size_t tail = (header.NumEntries() - index - remove) * size;
+	uint8* entries = (uint8*)node->extent_entries;
+	if (total <= header.MaxEntries()) {
+		memmove(entries + (index + length) * size,
+			entries + (index + remove) * size, tail);
+		memcpy(entries + index * size, records, length * size);
+		header.SetNumEntries(total);
+		fInode->SetExtentChecksum(node);
+		return B_OK;
+	}
+
+	if (node == fStream && header.Depth() == EXT2_EXTENT_MAX_DEPTH)
+		return B_FILE_TOO_LARGE;
+
+	uint8* all = (uint8*)malloc(total * size);
+	if (all == NULL)
+		return B_NO_MEMORY;
+	MemoryDeleter deleter(all);
+	memcpy(all, entries, index * size);
+	memcpy(all + index * size, records, length * size);
+	memcpy(all + (index + length) * size, entries + (index + remove) * size,
+		tail);
+
+	uint32 group = 0;
+	uint32 allocated;
+	fsblock_t physical = fFirstBlock;
+	status_t status = fVolume->AllocateBlocks(transaction, 1, 1, group,
+		physical, allocated);
+	if (status != B_OK)
+		return status;
+	added++;
+
+	CachedBlock cached(fVolume);
+	ext2_extent_stream* right = (ext2_extent_stream*)cached.SetToWritable(
+		transaction, physical, true);
+	if (right == NULL)
+		return B_IO_ERROR;
+	uint16 keep = node == fStream ? 0 : total / 2;
+	right->extent_header = header;
+	right->extent_header.SetMaxEntries((fVolume->BlockSize()
+		- sizeof(header) - sizeof(ext2_extent_tail)) / size);
+	right->extent_header.SetNumEntries(total - keep);
+	memcpy(right->extent_entries, all + keep * size, (total - keep) * size);
+	fInode->SetExtentChecksum(right);
+
+	ext2_extent_index link = {};
+	link.SetLogicalBlock(right->extent_entries[0].LogicalBlock());
+	link.SetPhysicalBlock(physical);
+	if (node == fStream) {
+		header.SetNumEntries(1);
+		header.SetDepth(header.Depth() + 1);
+		node->extent_index[0] = link;
+	} else {
+		memcpy(entries, all, keep * size);
+		header.SetNumEntries(keep);
+		fInode->SetExtentChecksum(node);
+		sibling = link;
+	}
 	return B_OK;
 }
 

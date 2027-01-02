@@ -26,6 +26,8 @@ public:
 
 	status_t		FindBlock(off_t offset, fsblock_t& block,
 						uint32 *_count = NULL);
+	status_t		FillHole(Transaction& transaction, uint32 start,
+						uint32& count, off_t& added);
 	status_t		Enlarge(Transaction& transaction, off_t& numBlocks);
 	status_t		Shrink(Transaction& transaction, off_t& numBlocks);
 	void			Init();
@@ -33,6 +35,12 @@ public:
 	bool			Check();
 
 private:
+	status_t		_FillHole(Transaction& transaction, ext2_extent_stream* node,
+						uint32 start, uint32& count, off_t& added,
+						ext2_extent_index& sibling);
+	status_t		_Replace(Transaction& transaction, ext2_extent_stream* node,
+						uint16 index, uint16 remove, const void* records,
+						uint16 length, off_t& added, ext2_extent_index& sibling);
 	status_t		_FreeBlocks(Transaction& transaction, off_t firstBlock,
 						off_t& _freed);
 	status_t		_CheckHeader(const ext2_extent_stream* stream,

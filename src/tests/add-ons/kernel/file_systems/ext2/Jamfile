@@ -1,0 +1,4 @@
+SubDir HAIKU_TOP src tests add-ons kernel file_systems ext2 ;
+
+SimpleTest ext2_index_test : ext2_index_test.cpp ;
+SimpleTest ext2_sparse_test : ext2_sparse_test.cpp ;

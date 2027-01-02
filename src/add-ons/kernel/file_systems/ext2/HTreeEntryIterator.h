@@ -33,6 +33,8 @@ public:
 			void				Restart();
 
 			bool				IsFull() const;
+			status_t			Split(Transaction& transaction,
+									uint32 logicalBlock);
 			status_t			InsertEntry(Transaction& transaction,
 									uint32 hash, uint32 block,
 									bool hasCollision);

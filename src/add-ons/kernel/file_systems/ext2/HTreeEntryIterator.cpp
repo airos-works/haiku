@@ -304,13 +304,88 @@ HTreeEntryIterator::Restart()
 }
 
 
-/*!	Whether there is no room for another entry. To split a block of the index is
-	not implemented.
-*/
 bool
 HTreeEntryIterator::IsFull() const
 {
 	return fCount >= fLimit;
+}
+
+
+/*!	Make room for one more leaf pointer. The caller has appended an empty
+	index block at logicalBlock, and will insert after the current entry.
+*/
+status_t
+HTreeEntryIterator::Split(Transaction& transaction, uint32 logicalBlock)
+{
+	if (fCount != fLimit || fCount < 2 || fCurrentEntry < fFirstEntry
+		|| fCurrentEntry >= fFirstEntry + fCount) {
+		return B_BAD_DATA;
+	}
+	if (fParent != NULL && fParent->IsFull())
+		return B_DEVICE_FULL;
+
+	fsblock_t physical;
+	status_t status = fDirectory->FindBlock((off_t)logicalBlock * fBlockSize,
+		physical);
+	if (status != B_OK)
+		return status;
+	if (physical == 0 || physical == fBlockNum)
+		return B_BAD_DATA;
+
+	CachedBlock oldBlock(fVolume);
+	CachedBlock newBlock(fVolume);
+	uint8* oldData = oldBlock.SetToWritable(transaction, fBlockNum);
+	uint8* newData = newBlock.SetToWritable(transaction, physical, true);
+	if (oldData == NULL || newData == NULL)
+		return B_IO_ERROR;
+
+	HTreeEntry* entries = (HTreeEntry*)oldData + fFirstEntry;
+	HTreeIndirectNode* node = (HTreeIndirectNode*)newData;
+	node->fake_entry.SetEntryLength(fBlockSize);
+
+	// The root has less space than an indirect node. Move all its entries
+	// down on the first split. Later split full indirect nodes in half.
+	const uint16 keep = fParent == NULL ? 0 : fCount / 2;
+	const uint16 moved = fCount - keep;
+	uint32 size = fBlockSize - sizeof(HTreeIndirectNode);
+	if (fVolume->HasMetaGroupChecksumFeature())
+		size -= sizeof(ext2_htree_tail);
+
+	memcpy(node->entries, entries + keep, moved * sizeof(HTreeEntry));
+	HTreeCountLimit* limits = (HTreeCountLimit*)node->entries;
+	limits->SetCount(moved);
+	limits->SetLimit(size / sizeof(HTreeEntry));
+
+	HTreeEntryIterator sibling(physical, fBlockSize, fDirectory, NULL);
+	sibling.fCount = moved;
+	sibling._SetHTreeEntryChecksum(newData);
+
+	const uint16 current = fCurrentEntry - fFirstEntry;
+	if (fParent == NULL) {
+		HTreeRoot* root = (HTreeRoot*)oldData;
+		root->indirection_levels = 1;
+		entries[0].SetBlock(logicalBlock);
+		fCount = 1;
+	} else {
+		// The first hash is implicit in a node. Keep its collision bit
+		// in the parent when it moves there.
+		uint32 hash = entries[keep].Hash();
+		status = fParent->InsertEntry(transaction, hash, logicalBlock, hash & 1);
+		if (status != B_OK)
+			return status;
+		fCount = keep;
+	}
+	((HTreeCountLimit*)entries)->SetCount(fCount);
+	_SetHTreeEntryChecksum(oldData);
+
+	if (current >= keep) {
+		fFirstEntry = 1;
+		fCurrentEntry = fFirstEntry + current - keep;
+		fBlockNum = physical;
+		fCount = moved;
+		fLimit = limits->Limit();
+	}
+	return B_OK;
 }
 
 

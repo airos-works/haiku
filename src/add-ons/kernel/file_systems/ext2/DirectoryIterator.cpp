@@ -287,30 +287,21 @@ DirectoryIterator::AddEntry(Transaction& transaction, const char* name,
 	if (status != B_ENTRY_NOT_FOUND)
 		return status;
 
-	bool firstSplit = fNumBlocks == 1 && fVolume->IndexedDirectories();
+	const bool firstSplit = fNumBlocks == 1 && fVolume->IndexedDirectories();
+	const bool splitIndex = fIndexing && fParent->IsFull();
 
-	if (fIndexing) {
-		TRACE("DirectoryIterator::AddEntry(): Adding another HTree leaf\n");
-		if (fParent->IsFull()) {
-			// TODO: split the block of the index
-			ERROR("The index of directory %" B_PRIdINO " is full\n",
-				fDirectory->ID());
-			return B_DEVICE_FULL;
-		}
-	}
-
-	fNumBlocks++;
-
-	if (firstSplit) {
-		// Allocate another block (fNumBlocks should become 3)
-		TRACE("DirectoryIterator::AddEntry(): Creating index for directory\n");
-		fNumBlocks++;
-	} else
-		TRACE("DirectoryIterator::AddEntry(): Enlarging directory\n");
-
-	status = fDirectory->Resize(transaction, fNumBlocks * fBlockSize);
+	// Keep the new leaf last. An extra block before it holds either the
+	// first leaf moved out of the root or a new indirect index node.
+	fNumBlocks += firstSplit || splitIndex ? 2 : 1;
+	status = fDirectory->Resize(transaction, (off_t)fNumBlocks * fBlockSize);
 	if (status != B_OK)
 		return status;
+
+	if (splitIndex) {
+		status = fParent->Split(transaction, fNumBlocks - 2);
+		if (status != B_OK)
+			return status;
+	}
 
 	if (firstSplit || fIndexing) {
 		// firstSplit and fIndexing are mutually exclusive
