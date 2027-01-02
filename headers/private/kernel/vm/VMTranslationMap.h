@@ -48,6 +48,7 @@ public:
 	virtual	void				UnmapPages(VMArea* area, addr_t base,
 									size_t size, bool updatePageQueue,
 									bool deletingAddressSpace = false);
+			void				UnmapDetachedArea(VMArea* area);
 	virtual	void				UnmapArea(VMArea* area,
 									bool deletingAddressSpace,
 									bool ignoreTopCachePageFlags);

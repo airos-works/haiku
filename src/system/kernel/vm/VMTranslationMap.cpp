@@ -67,6 +67,41 @@ VMTranslationMap::UnmapPages(VMArea* area, addr_t base, size_t size,
 }
 
 
+/*!	Unmap a detached user area whose private RAM cache is about to be
+	deleted. The caller holds the cache lock and the address space read
+	lock. No other thread can find the area or reuse its address range.
+*/
+void
+VMTranslationMap::UnmapDetachedArea(VMArea* area)
+{
+	// No accessed or modified flags need to survive. Clear whole ranges of
+	// entries, letting faults in other areas take the map between batches.
+	const size_t kBatchSize = 1024 * B_PAGE_SIZE;
+	for (size_t offset = 0; offset < area->Size();) {
+		size_t size = min_c(kBatchSize, area->Size() - offset);
+		addr_t start = area->Base() + offset;
+		Lock();
+		status_t status = Unmap(start, start + size - 1);
+		Unlock();
+		if (status != B_OK)
+			panic("cannot unmap detached area %p: %x", area, status);
+		offset += size;
+	}
+
+	// All translations are gone. The area is ours alone, and the cache
+	// lock still protects the page mappings until we finish removing them.
+	while (vm_page_mapping* mapping = area->mappings.RemoveHead()) {
+		vm_page* page = mapping->page;
+		ASSERT(page->Cache() == area->cache);
+		page->mappings.Remove(mapping);
+		if (!page->IsMapped())
+			vm_page_add_mapped_pages(-1);
+		vm_free_page_mapping(page->PhysicalPageNumber(), mapping,
+			CACHE_DONT_WAIT_FOR_MEMORY);
+	}
+}
+
+
 /*!	Unmaps all of an area's pages.
 
 	If \a deletingAddressSpace is \c true, the address space the area belongs to

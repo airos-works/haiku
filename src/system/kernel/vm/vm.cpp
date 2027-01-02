@@ -328,7 +328,8 @@ static VMPhysicalPageMapper* sPhysicalPageMapper;
 
 // function declarations
 static void delete_area(VMAddressSpace* addressSpace, VMArea* area,
-	bool deletingAddressSpace, bool alreadyRemoved = false);
+	bool deletingAddressSpace, bool alreadyRemoved = false,
+	AddressSpaceWriteLocker* finalLocker = NULL);
 static status_t check_protection(team_id& team, uint32* protection);
 
 
@@ -1293,7 +1294,8 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
 	The address space must be write-locked.
 	The caller must ensure that no part of the given range is wired.
 	\param locker See cut_area(). When this returns \c B_BUSY, areas in the
-		range may be gone already.
+		range may be gone already. On success the lock may be released if
+		a single complete user area was removed.
 */
 static status_t
 unmap_address_range(VMAddressSpace* addressSpace, addr_t address, addr_t size,
@@ -1319,6 +1321,14 @@ unmap_address_range(VMAddressSpace* addressSpace, addr_t address, addr_t size,
 	for (VMAddressSpace::AreaRangeIterator it
 			= addressSpace->GetAreaRangeIterator(address, size);
 		VMArea* area = it.Next();) {
+
+		// Only the exact, single-area case can finish without another
+		// look at the address space after dropping its write lock.
+		if (!kernel && locker != NULL && address == area->Base()
+			&& size == area->Size()) {
+			delete_area(addressSpace, area, false, false, locker);
+			return B_OK;
+		}
 
 		status_t error = cut_area(addressSpace, area, address, size, NULL,
 			kernel, locker);
@@ -3147,10 +3157,13 @@ vm_change_clones_to_null_areas(area_id areaId)
 		of being deleted.
 	\param alreadyRemoved \c true, if the area was already removed from the global
 		areas map (and thus had its ID deallocated.)
+	\param finalLocker If given, the caller is done with the address space.
+		The lock can be downgraded and released here.
 */
 static void
 delete_area(VMAddressSpace* addressSpace, VMArea* area,
-	bool deletingAddressSpace, bool alreadyRemoved)
+	bool deletingAddressSpace, bool alreadyRemoved,
+	AddressSpaceWriteLocker* finalLocker)
 {
 	ASSERT(!area->IsWired());
 
@@ -3160,6 +3173,7 @@ delete_area(VMAddressSpace* addressSpace, VMArea* area,
 	// At this point the area is removed from the global hash table, but
 	// still exists in the area list.
 
+	bool detached = false;
 	// Unmap the virtual address space the area occupied.
 	{
 		// We need to lock the complete cache chain.
@@ -3174,8 +3188,25 @@ delete_area(VMAddressSpace* addressSpace, VMArea* area,
 		bool ignoreTopCachePageFlags
 			= topCache->temporary && topCache->RefCount() == 2;
 
-		area->address_space->TranslationMap()->UnmapArea(area,
-			deletingAddressSpace, ignoreTopCachePageFlags);
+		// A fault in an unrelated area need not wait while we tear down
+		// a private anonymous mapping. Make this area invisible to faults
+		// first. The read lock still rules out reuse of the range until
+		// all translations, including the TLBs, have been invalidated.
+		// Keep walking mappings for sparse areas to avoid scanning holes.
+		if (finalLocker != NULL && ignoreTopCachePageFlags
+			&& topCache->source == NULL && is_area_only_cache_user(area)
+			&& area->wiring == B_NO_LOCK && area->MemoryType() == 0
+			&& area->Size() >= 1024 * 1024
+			&& topCache->page_count >= area->Size() / B_PAGE_SIZE / 2) {
+			ASSERT(addressSpace != VMAddressSpace::Kernel());
+			addressSpace->RemoveArea(area, 0);
+			detached = true;
+			finalLocker->DegradeToReadLock();
+			addressSpace->TranslationMap()->UnmapDetachedArea(area);
+		} else {
+			addressSpace->TranslationMap()->UnmapArea(area,
+				deletingAddressSpace, ignoreTopCachePageFlags);
+		}
 	}
 
 	// UnmapArea() has moved the area's modified flags to its pages. Those of a
@@ -3190,9 +3221,12 @@ delete_area(VMAddressSpace* addressSpace, VMArea* area,
 		? HEAP_DONT_WAIT_FOR_MEMORY | HEAP_DONT_LOCK_KERNEL_SPACE : 0;
 
 	arch_vm_unset_memory_type(area);
-	addressSpace->RemoveArea(area, allocationFlags);
+	if (!detached)
+		addressSpace->RemoveArea(area, allocationFlags);
 
 	area->cache->RemoveArea(area);
+	if (detached)
+		finalLocker->Unlock();
 	area->cache->ReleaseRef();
 
 	addressSpace->DeleteArea(area, allocationFlags);
@@ -3223,7 +3257,7 @@ vm_delete_area(team_id team, area_id id, bool kernel)
 	if (!kernel && (area->protection & B_KERNEL_AREA) != 0)
 		return B_NOT_ALLOWED;
 
-	delete_area(locker.AddressSpace(), area, false);
+	delete_area(locker.AddressSpace(), area, false, false, kernel ? NULL : &locker);
 	return B_OK;
 }
 

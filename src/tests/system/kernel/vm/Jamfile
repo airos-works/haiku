@@ -12,6 +12,7 @@ SimpleTest mmap_cut_wired_test : mmap_cut_wired_test.c ;
 SimpleTest mmap_cut_swap_test : mmap_cut_swap_test.cpp ;
 SimpleTest mmap_invalid_tests : mmap_invalid_tests.cpp ;
 SimpleTest mmap_fixed_test : mmap_fixed_test.cpp ;
+SimpleTest unmap_fault_test : unmap_fault_test.cpp : [ TargetLibstdc++ ] ;
 SimpleTest mmap_read_self_test : mmap_read_self_test.cpp ;
 SimpleTest madvise_dontneed_test : madvise_dontneed_test.cpp ;
 SimpleTest madvise_shared_cache_test : madvise_shared_cache_test.cpp ;

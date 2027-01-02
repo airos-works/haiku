@@ -434,10 +434,11 @@ RISCV64VMTranslationMap::Unmap(addr_t start, addr_t end)
 	for (addr_t page = start; page < end; page += B_PAGE_SIZE) {
 		std::atomic<Pte>* pte = LookupPte(page, false, NULL);
 		if (pte != NULL) {
-			fMapCount--;
 			Pte oldPte = pte->exchange({});
-			if (oldPte.isValid)
-				EntryRemoved(pte);
+			if (!oldPte.isValid)
+				continue;
+			fMapCount--;
+			EntryRemoved(pte);
 			if (oldPte.isAccessed)
 				InvalidatePage(page);
 		}
