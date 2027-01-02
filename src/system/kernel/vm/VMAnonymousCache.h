@@ -27,6 +27,7 @@ extern "C" {
 	void swap_init_post_modules(void);
 	bool swap_free_page_swap_space(vm_page* page);
 	uint32 swap_total_swap_pages(void);
+	bool swap_is_enabled(void);
 }
 
 

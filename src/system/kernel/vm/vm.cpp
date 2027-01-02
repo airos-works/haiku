@@ -1793,6 +1793,43 @@ vm_reserve_address_range(team_id team, void** _address, uint32 addressSpec,
 }
 
 
+// With no swap, private writable mappings can exhaust physical memory
+// before their commitments exhaust the memory pool. Page tables, in-flight
+// I/O and faults need pages too. At that point even the thread which
+// would release the memory can block forever waiting for pages (#644).
+//
+// Only limit a team requesting the majority of RAM for such mappings.
+// Other teams must still be able to start, and existing areas must still
+// be able to fault. The caller has the address space write locked.
+static bool
+would_exhaust_memory(VMAddressSpace* space, size_t size)
+{
+#if ENABLE_SWAP_SUPPORT
+	if (swap_is_enabled())
+		return false;
+#endif
+
+	// Leave the memory warning threshold, capped on large machines.
+	const uint64 memory = (uint64)vm_page_num_pages() * B_PAGE_SIZE;
+	const off_t reserve = std::min<uint64>(memory / 64, 32 * 1024 * 1024);
+	if (vm_available_memory() - reserve >= (off_t)size)
+		return false;
+
+	// Only walk the areas when close to the limit. Don't count stacks,
+	// shared mappings, or virtual address space reserved for later use.
+	uint64 total = size;
+	VMAddressSpace::AreaIterator it = space->GetAreaIterator();
+	while (VMArea* area = it.Next()) {
+		if (area->cache_type == CACHE_TYPE_RAM
+			&& (area->protection & (B_WRITE_AREA | B_SHARED_AREA
+				| B_OVERCOMMITTING_AREA | B_STACK_AREA)) == B_WRITE_AREA) {
+			total += area->Size();
+		}
+	}
+	return total > memory / 2;
+}
+
+
 /*! \brief Creates an anonymous area in \a team's address space.
 
 	A new cache (marked \c temporary) will be created for it.
@@ -2034,6 +2071,14 @@ vm_create_anonymous_area(team_id team, const char *name, addr_t size,
 		&& (flags & CREATE_AREA_UNMAP_ADDRESS_RANGE) != 0
 		&& wait_if_address_range_is_wired(addressSpace,
 			(addr_t)virtualAddressRestrictions->address, size, &locker));
+
+	if (priority == VM_PRIORITY_USER && !canOvercommit && wiring == B_NO_LOCK
+		&& (protection & (B_WRITE_AREA | B_SHARED_AREA)) == B_WRITE_AREA
+		&& (flags & CREATE_AREA_UNMAP_ADDRESS_RANGE) == 0
+		&& would_exhaust_memory(addressSpace, size)) {
+		status = B_NO_MEMORY;
+		goto err1;
+	}
 
 	// create an anonymous cache
 	// if it's a stack, make sure that two pages are available at least

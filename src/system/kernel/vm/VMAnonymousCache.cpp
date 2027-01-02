@@ -2273,6 +2273,13 @@ swap_free_page_swap_space(vm_page* page)
 }
 
 
+bool
+swap_is_enabled()
+{
+	return atomic_get64(&sTotalSwapSpace) != 0;
+}
+
+
 uint32
 swap_total_swap_pages()
 {
