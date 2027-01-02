@@ -466,6 +466,10 @@ UnixStreamEndpoint::_SendChunk(const iovec* vecs, size_t vecCount,
 	locker.Unlock();
 	peerLocker.Unlock();
 
+	size_t totalSize = 0;
+	for (size_t i = 0; i < vecCount; i++)
+		totalSize += vecs[i].iov_len;
+
 	ssize_t result = peerFifo->Write(vecs, vecCount, ancillaryData, NULL, timeout);
 
 	// Notify select()ing readers, if we successfully wrote anything.
@@ -473,11 +477,11 @@ UnixStreamEndpoint::_SendChunk(const iovec* vecs, size_t vecCount,
 	bool notifyRead = (error == B_OK && readable > 0
 		&& !peerFifo->IsReadShutdown());
 
-	// Notify select()ing writers, if we failed to write anything and there's
-	// still room to write.
+	// Notify select()ing writers, if we wrote less than we wanted to and
+	// there's still room to write: the readers took us for the one to use it.
 	size_t writable = peerFifo->Writable();
-	bool notifyWrite = (error != B_OK && writable > 0
-		&& !peerFifo->IsWriteShutdown());
+	bool notifyWrite = ((result < 0 || (size_t)result < totalSize)
+		&& writable > 0 && !peerFifo->IsWriteShutdown());
 
 	// re-lock our endpoint (unlock FIFO to respect locking order)
 	fifoLocker.Unlock();
@@ -568,6 +572,10 @@ UnixStreamEndpoint::Receive(const iovec* vecs, size_t vecCount,
 	// unlock endpoint
 	locker.Unlock();
 
+	size_t totalSize = 0;
+	for (size_t i = 0; i < vecCount; i++)
+		totalSize += vecs[i].iov_len;
+
 	ssize_t result = fifo->Read(vecs, vecCount, _ancillaryData, NULL, timeout,
 		(flags & MSG_PEEK) != 0);
 
@@ -576,11 +584,11 @@ UnixStreamEndpoint::Receive(const iovec* vecs, size_t vecCount,
 	bool notifyWrite = (result >= 0 && writable > 0
 		&& !fifo->IsWriteShutdown());
 
-	// Notify select()ing readers, if we failed to read anything and there's
-	// still something left to read.
+	// Notify select()ing readers, if we read less than we wanted to and there's
+	// still something left to read: the writers took us for the one to get it.
 	size_t readable = fifo->Readable();
-	bool notifyRead = (result < 0 && readable > 0
-		&& !fifo->IsReadShutdown());
+	bool notifyRead = ((result < 0 || (size_t)result < totalSize)
+		&& readable > 0 && !fifo->IsReadShutdown());
 
 	// re-lock our endpoint (unlock FIFO to respect locking order)
 	fifoLocker.Unlock();

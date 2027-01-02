@@ -23,6 +23,11 @@
 static const size_t kInitialBufferAllocation = 4096;
 	// including the ring_buffer itself
 
+static const size_t kUnlockedCopySize = 4096;
+	// from this size on, reader and writer copy at the same time
+static const size_t kMaxCopySize = 16384;
+	// how much is copied before the other side gets to see it
+
 
 // #pragma mark - UnixRequest
 
@@ -36,6 +41,7 @@ UnixRequest::UnixRequest(const iovec* vecs, size_t count,
 	fAncillaryData(ancillaryData),
 	fTotalSize(0),
 	fBytesTransferred(0),
+	fPending(0),
 	fVecIndex(0),
 	fVecOffset(0),
 	fAddress(address),
@@ -163,14 +169,21 @@ UnixBufferQueue::Writable() const
 	buffers took 137 KB of kernel memory for each.
 */
 size_t
-UnixBufferQueue::_PrepareWrite(size_t size)
+UnixBufferQueue::_PrepareWrite(UnixFifo& fifo, size_t size)
 {
-	size = min_c(size, Writable());
+	size_t available;
+	while (true) {
+		size = min_c(size, Writable());
 
-	const size_t available
-		= fBuffer != NULL ? ring_buffer_writable(fBuffer) : 0;
-	if (available >= size)
-		return size;
+		available = fBuffer != NULL ? ring_buffer_writable(fBuffer) : 0;
+		if (available >= size)
+			return size;
+
+		// The buffer cannot be replaced while someone is reading from it. We
+		// only have to wait until it has its full size, a few times at most.
+		if (!fifo.WaitForReader())
+			break;
+	}
 
 	const size_t readable = Readable();
 	size_t allocation = kInitialBufferAllocation;
@@ -192,123 +205,170 @@ UnixBufferQueue::_PrepareWrite(size_t size)
 }
 
 
+/*!	Copies \a size bytes that begin at \a position from the buffer. */
 status_t
-UnixBufferQueue::Read(UnixRequest& request)
+UnixBufferQueue::_CopyFrom(size_t position, uint8* data, size_t size)
 {
-	bool user = gStackModule->is_syscall();
+	const size_t upper = min_c(size, fBuffer->size - position);
+	const size_t lower = size - upper;
 
-	size_t readable = Readable();
+	if (!gStackModule->is_syscall()) {
+		memcpy(data, fBuffer->buffer + position, upper);
+		memcpy(data + upper, fBuffer->buffer, lower);
+		return B_OK;
+	}
+
+	if (user_memcpy(data, fBuffer->buffer + position, upper) != B_OK
+		|| (lower > 0
+			&& user_memcpy(data + upper, fBuffer->buffer, lower) != B_OK))
+		return B_BAD_ADDRESS;
+	return B_OK;
+}
+
+
+/*!	Copies \a size bytes to \a position in the buffer. */
+status_t
+UnixBufferQueue::_CopyTo(size_t position, const uint8* data, size_t size)
+{
+	const size_t upper = min_c(size, fBuffer->size - position);
+	const size_t lower = size - upper;
+
+	if (!gStackModule->is_syscall()) {
+		memcpy(fBuffer->buffer + position, data, upper);
+		memcpy(fBuffer->buffer, data + upper, lower);
+		return B_OK;
+	}
+
+	if (user_memcpy(fBuffer->buffer + position, data, upper) != B_OK
+		|| (lower > 0
+			&& user_memcpy(fBuffer->buffer, data + upper, lower) != B_OK))
+		return B_BAD_ADDRESS;
+	return B_OK;
+}
+
+
+/*!	Adjusts the offsets of the ancillary data after \a bytes have been removed
+	from the buffer. What belongs to them is added to the \a request, or
+	deleted, if that is \c NULL.
+*/
+void
+UnixBufferQueue::_AdvanceAncillaryData(size_t bytes, UnixRequest* request)
+{
+	AncillaryDataEntry* entry = fAncillaryData.Head();
+	while (entry != NULL && bytes > entry->offset) {
+		fAncillaryData.RemoveHead();
+		bytes -= entry->offset;
+		if (request != NULL)
+			request->AddAncillaryData(entry->data);
+		else
+			gStackModule->delete_ancillary_data_container(entry->data);
+		delete entry;
+
+		entry = fAncillaryData.Head();
+	}
+
+	if (entry != NULL)
+		entry->offset -= bytes;
+}
+
+
+/*!	Reads as much as there is, and the request has room for.
+	Larger pieces of a stream are copied with the FIFO unlocked, so that the
+	writer can go on meanwhile: only one reader is ever here, the writer does
+	not touch the data in the buffer, and the buffer is not replaced until the
+	reader is done.
+*/
+status_t
+UnixBufferQueue::Read(UnixFifo& fifo, UnixRequest& request)
+{
 	const bool clone = request.IsClone();
-	const bool datagram = fType == UnixFifoType::Datagram;
+	const bool stream = fType == UnixFifoType::Stream;
 	void* data;
 	size_t size;
 
 	DatagramEntry* datagramEntry = NULL;
-	if (fType == UnixFifoType::Datagram) {
+	if (!stream) {
 		datagramEntry = fDatagrams.Head();
 		if (datagramEntry == NULL)
 			return B_ERROR;
-
-		if (datagramEntry->size > readable)
-			TRACE("UnixBufferQueue::Read(): expected to read a datagram of size %lu, "
-				"but only %lu bytes are readable\n", datagramEntry->size, readable);
-		else
-			readable = datagramEntry->size;
-	} else if (AncillaryDataEntry* entry = fAncillaryData.Head()) {
-		// A stream read must not take the ancillary data of more than one
-		// write, as on Linux (unix_stream_read_generic() stops once it has
-		// detached an skb's descriptors), which IPC users such as Ladybird's
-		// LibIPC rely on. Entry offsets are relative to the previous entry
-		// (see Write()), so if this read reaches the head entry, stop where
-		// the next entry's data begin.
-		if (readable > entry->offset) {
-			AncillaryDataEntry* next = fAncillaryData.GetNext(entry);
-			if (next != NULL && readable - entry->offset > next->offset)
-				readable = entry->offset + next->offset;
-		}
 	}
 
-	while (readable > 0 && request.GetCurrentChunk(data, size)) {
-		if (size > readable)
-			size = readable;
+	while (true) {
+		size_t readable = stream ? Readable() : datagramEntry->size;
+		bool complete = clone || !stream;
 
-		// A datagram stays in the buffer until all of it could be copied.
-		ssize_t bytesRead;
-		if (user) {
-			if (clone || datagram) {
-				bytesRead = ring_buffer_user_peek(fBuffer, request.BytesTransferred(),
-					(uint8*)data, size);
-			} else {
-				bytesRead = ring_buffer_user_read(fBuffer, (uint8*)data, size);
-			}
-		} else {
-			if (clone || datagram) {
-				bytesRead = ring_buffer_peek(fBuffer, request.BytesTransferred(),
-					(uint8*)data, size);
-			} else {
-				bytesRead = ring_buffer_read(fBuffer, (uint8*)data, size);
+		if (AncillaryDataEntry* entry = stream ? fAncillaryData.Head() : NULL) {
+			// A stream read must not take the ancillary data of more than one
+			// write, as on Linux (unix_stream_read_generic() stops once it has
+			// detached an skb's descriptors), which IPC users such as
+			// Ladybird's LibIPC rely on. Entry offsets are relative to the
+			// previous entry (see Write()), so if this read reaches the head
+			// entry, stop where the next entry's data begin.
+			if (readable > entry->offset) {
+				AncillaryDataEntry* next = fAncillaryData.GetNext(entry);
+				if (next != NULL && readable - entry->offset > next->offset)
+					readable = entry->offset + next->offset;
+				complete = true;
 			}
 		}
-		if (bytesRead < 0)
-			return bytesRead;
-		if (bytesRead == 0)
-			return B_ERROR;
 
-		if (clone || datagram) {
-			// Clone, respectively attach ancillary data afterwards
-		} else if (AncillaryDataEntry* entry = fAncillaryData.Head()) {
-			// Adjust ancillary data entry offsets, respectively attach the ones
-			// that belong to the read data to the request.
-			size_t offsetDelta = bytesRead;
-			while (entry != NULL && offsetDelta > entry->offset) {
-				// entry data have been read -- add ancillary data to request
-				fAncillaryData.RemoveHead();
-				offsetDelta -= entry->offset;
-				request.AddAncillaryData(entry->data);
-				delete entry;
+		// Others can have what this request leaves.
+		readable = min_c((off_t)readable, request.BytesRemaining());
+		if (readable == 0)
+			break;
+		if (!clone && stream)
+			fifo.SetReadPending(request, readable);
 
-				entry = fAncillaryData.Head();
+		while (readable > 0 && request.GetCurrentChunk(data, size)) {
+			size = min_c(size, readable);
+
+			// (the data of a datagram stay in the buffer until all are copied)
+			const size_t offset = stream && !clone
+				? 0 : request.BytesTransferred();
+			const size_t position = (fBuffer->first + offset) % fBuffer->size;
+
+			const bool unlock = stream && !clone && size >= kUnlockedCopySize;
+			if (unlock) {
+				size = min_c(size, kMaxCopySize);
+				fifo.Unlock();
 			}
 
-			if (entry != NULL)
-				entry->offset -= offsetDelta;
+			status_t status = _CopyFrom(position, (uint8*)data, size);
+
+			if (unlock)
+				fifo.Lock();
+			if (status != B_OK)
+				return status;
+
+			request.AddBytesTransferred(size);
+			readable -= size;
+
+			if (stream && !clone) {
+				ring_buffer_flush(fBuffer, size);
+				_AdvanceAncillaryData(size, &request);
+				fifo.SetReadPending(request, readable);
+				fifo.SpaceAdded();
+			}
 		}
 
-		request.AddBytesTransferred(bytesRead);
-		readable -= bytesRead;
+		// The writer may have added something meanwhile. Do not go on if this
+		// could get us the ancillary data of another write.
+		if (complete || request.AncillaryData() != NULL)
+			break;
 	}
 
-	if (!clone && datagram) {
-		const size_t datagramSize = request.BytesTransferred() + readable;
-
+	if (!clone && !stream) {
 		fDatagrams.RemoveHead();
+		if (datagramEntry->size > 0)
+			ring_buffer_flush(fBuffer, datagramEntry->size);
 
-		if (request.Address() != NULL)
-			memcpy(request.Address(), &datagramEntry->address, sizeof(datagramEntry->address));
-		delete datagramEntry;
-
-		if (datagramSize > 0)
-			ring_buffer_flush(fBuffer, datagramSize);
-
-		size_t offsetDelta = datagramSize;
-		AncillaryDataEntry* entry = fAncillaryData.Head();
-		while (entry != NULL && offsetDelta > entry->offset) {
-			fAncillaryData.RemoveHead();
-			offsetDelta -= entry->offset;
-			if (request.BytesTransferred() > 0)
-				request.AddAncillaryData(entry->data);
-			else
-				gStackModule->delete_ancillary_data_container(entry->data);
-			delete entry;
-
-			entry = fAncillaryData.Head();
+		_AdvanceAncillaryData(request.BytesTransferred(), &request);
+		const size_t left = datagramEntry->size - request.BytesTransferred();
+		if (left > 0) {
+			_AdvanceAncillaryData(left, NULL);
+			// for MSG_TRUNC on atomic sockets
+			request.AddBytesTransferred(left);
 		}
-
-		if (entry != NULL)
-			entry->offset -= offsetDelta;
-
-		// for MSG_TRUNC on atomic sockets
-		request.AddBytesTransferred(readable);
 	}
 
 	if (clone) {
@@ -320,32 +380,36 @@ UnixBufferQueue::Read(UnixRequest& request)
 			request.CloneAncillaryData(entry->data);
 			entry = fAncillaryData.GetNext(entry);
 		}
-		if (fType == UnixFifoType::Datagram && request.Address() != NULL)
-			memcpy(request.Address(), &datagramEntry->address, sizeof(datagramEntry->address));
 	}
 
+	if (datagramEntry != NULL) {
+		if (request.Address() != NULL) {
+			memcpy(request.Address(), &datagramEntry->address,
+				sizeof(datagramEntry->address));
+		}
+		if (!clone)
+			delete datagramEntry;
+	}
 
 	return B_OK;
 }
 
 
+/*!	Writes as much as there is space for.
+	Larger pieces of a stream are copied with the FIFO unlocked, like in Read():
+	only one writer is ever here, and no reader looks at the free part of the
+	buffer.
+*/
 status_t
-UnixBufferQueue::Write(UnixRequest& request)
+UnixBufferQueue::Write(UnixFifo& fifo, UnixRequest& request)
 {
-	bool user = gStackModule->is_syscall();
-
-	const size_t requested = min_c((size_t)request.BytesRemaining(),
-		Writable());
-	size_t writable = _PrepareWrite(requested);
-	if (writable == 0 && requested > 0)
-		return B_NO_MEMORY;
-
+	const bool stream = fType == UnixFifoType::Stream;
 	void* data;
 	size_t size;
 
 	DatagramEntry* datagramEntry = NULL;
 	ObjectDeleter<DatagramEntry> datagramEntryDeleter;
-	if (fType == UnixFifoType::Datagram) {
+	if (!stream) {
 		datagramEntry = new(std::nothrow) DatagramEntry;
 		if (datagramEntry == NULL)
 			return B_NO_MEMORY;
@@ -354,71 +418,110 @@ UnixBufferQueue::Write(UnixRequest& request)
 		if (request.Address() != NULL)
 			memcpy(&datagramEntry->address, request.Address(), sizeof(datagramEntry->address));
 		datagramEntry->size = request.TotalSize();
-
-		// UnixFifo has checked that the capacity allows for it
-		if (writable < datagramEntry->size) {
-			TRACE("UnixBufferQueue::Write(): not enough space for"
-				"datagram of size %lu (%lu bytes left)\n", datagramEntry->size, writable);
-			return B_NO_MEMORY;
-		}
 	}
 
 	// If the request has ancillary data create an entry first.
 	AncillaryDataEntry* ancillaryEntry = NULL;
 	ObjectDeleter<AncillaryDataEntry> ancillaryEntryDeleter;
-	if (writable > 0 && request.AncillaryData() != NULL) {
+	if (request.BytesRemaining() > 0 && request.AncillaryData() != NULL) {
 		ancillaryEntry = new(std::nothrow) AncillaryDataEntry;
 		if (ancillaryEntry == NULL)
 			return B_NO_MEMORY;
 
 		ancillaryEntryDeleter.SetTo(ancillaryEntry);
 		ancillaryEntry->data = request.AncillaryData();
-		ancillaryEntry->offset = Readable();
-
-		// The offsets are relative to the previous entry.
-		AncillaryDataList::Iterator it = fAncillaryData.GetIterator();
-		while (AncillaryDataEntry* entry = it.Next())
-			ancillaryEntry->offset -= entry->offset;
-			// TODO: This is inefficient when the list is long. Rather also
-			// store and maintain the absolute offset of the last queued entry.
 	}
 
-	// write as much as we can
 	status_t error = B_OK;
-	while (writable > 0 && request.GetCurrentChunk(data, size)) {
-		if (size > writable)
-			size = writable;
+	while (error == B_OK) {
+		// write as much as we can
+		if (stream && (request.BytesRemaining() == 0 || Writable() == 0))
+			break;
 
-		ssize_t bytesWritten;
-		if (user)
-			bytesWritten = ring_buffer_user_write(fBuffer, (uint8*)data, size);
-		else
-			bytesWritten = ring_buffer_write(fBuffer, (uint8*)data, size);
+		size_t writable = _PrepareWrite(fifo,
+			min_c(request.BytesRemaining(), (off_t)Writable()));
 
-		if (bytesWritten <= 0) {
-			error = bytesWritten < 0 ? bytesWritten : B_ERROR;
+		// UnixFifo has checked that the capacity allows for it
+		if (!stream && writable < datagramEntry->size) {
+			TRACE("UnixBufferQueue::Write(): not enough space for"
+				"datagram of size %lu (%lu bytes left)\n", datagramEntry->size, writable);
+			return B_NO_MEMORY;
+		}
+		if (stream && writable == 0) {
+			// (waiting for the reader, the capacity may have changed)
+			if (Writable() > 0)
+				error = B_NO_MEMORY;
 			break;
 		}
 
-		request.AddBytesTransferred(bytesWritten);
-		writable -= bytesWritten;
+		// Smaller writes to a stream appear as a whole, too.
+		const size_t part = stream ? min_c(writable, kMaxCopySize) : writable;
+		fifo.SetWritePending(request, writable);
+
+		size_t written = 0;
+			// what is in the buffer, but not part of its data yet
+		while (written < part && request.GetCurrentChunk(data, size)) {
+			size = min_c(size, part - written);
+
+			// (this stays the same when the reader takes data out of the buffer)
+			const size_t position = (fBuffer->first + fBuffer->in + written)
+				% fBuffer->size;
+
+			const bool unlock = stream && size >= kUnlockedCopySize;
+			if (unlock)
+				fifo.Unlock();
+			error = _CopyTo(position, (uint8*)data, size);
+			if (unlock)
+				fifo.Lock();
+
+			// Nothing may follow once the reader has been told that this is the
+			// end.
+			if (fifo.IsWriteShutdown() || fifo.IsReadShutdown()) {
+				request.TakeBackBytesTransferred(written);
+				return fifo.IsWriteShutdown() ? UNIX_FIFO_SHUTDOWN : EPIPE;
+			}
+			if (error != B_OK)
+				break;
+
+			request.AddBytesTransferred(size);
+			written += size;
+		}
+
+		if (!stream) {
+			// A datagram is queued as a whole, or not at all. The caller keeps
+			// the ancillary data.
+			if (error != B_OK)
+				return error;
+		} else if (written == 0)
+			break;
+
+		if (ancillaryEntry != NULL && written > 0) {
+			// The offsets are relative to the previous entry.
+			ancillaryEntry->offset = Readable();
+			AncillaryDataList::Iterator it = fAncillaryData.GetIterator();
+			while (AncillaryDataEntry* entry = it.Next())
+				ancillaryEntry->offset -= entry->offset;
+				// TODO: This is inefficient when the list is long. Rather also
+				// store and maintain the absolute offset of the last queued
+				// entry.
+
+			fAncillaryData.Add(ancillaryEntry);
+			ancillaryEntryDeleter.Detach();
+			request.UnsetAncillaryData();
+			ancillaryEntry = NULL;
+		}
+
+		if (written > 0)
+			fBuffer->in += written;
+		fifo.SetWritePending(request, writable - written);
+
+		// the reader may have made more space meanwhile
+		if (!stream)
+			break;
+		fifo.DataAdded();
 	}
 
-	if (error != B_OK && fType == UnixFifoType::Datagram) {
-		// A datagram is queued as a whole, or not at all: take back what has
-		// been copied. The caller keeps the ancillary data.
-		if (fBuffer != NULL)
-			fBuffer->in -= request.BytesTransferred();
-		return error;
-	}
-
-	if (ancillaryEntry != NULL && request.BytesTransferred() > 0) {
-		fAncillaryData.Add(ancillaryEntry);
-		ancillaryEntryDeleter.Detach();
-		request.UnsetAncillaryData();
-	}
-
-	if (fType == UnixFifoType::Datagram) {
+	if (!stream) {
 		fDatagrams.Add(datagramEntry);
 		datagramEntryDeleter.Detach();
 	}
@@ -452,11 +555,14 @@ UnixFifo::UnixFifo(size_t capacity, UnixFifoType type)
 	fReadRequested(0),
 	fWriteRequested(0),
 	fShutdown(0),
-	fType(type)
-
+	fType(type),
+	fReaderActive(false),
+	fWriterActive(false),
+	fCopyWaiters(0)
 {
 	fReadCondition.Init(this, "unix fifo read");
 	fWriteCondition.Init(this, "unix fifo write");
+	fCopyCondition.Init(this, "unix fifo copy");
 	mutex_init(&fLock, "unix fifo");
 }
 
@@ -496,13 +602,14 @@ UnixFifo::Read(const iovec* vecs, size_t vecCount,
 
 	UnixRequest request(vecs, vecCount, NULL, address, peek);
 	fReaders.Add(&request);
-	fReadRequested += request.TotalSize();
+	if (!peek)
+		SetReadPending(request, request.TotalSize());
 
 	status_t error = _Read(request, timeout);
 
 	bool firstInQueue = fReaders.Head() == &request;
 	fReaders.Remove(&request);
-	fReadRequested -= request.TotalSize();
+	SetReadPending(request, 0);
 
 	if (firstInQueue && !fReaders.IsEmpty()
 			&& (fBuffer.Readable() > 0 || fShutdown != 0)) {
@@ -550,13 +657,13 @@ UnixFifo::Write(const iovec* vecs, size_t vecCount,
 	UnixRequest request(vecs, vecCount, ancillaryData,
 		(struct sockaddr_storage*)address);
 	fWriters.Add(&request);
-	fWriteRequested += request.TotalSize();
+	SetWritePending(request, request.TotalSize());
 
 	status_t error = _Write(request, timeout);
 
 	bool firstInQueue = fWriters.Head() == &request;
 	fWriters.Remove(&request);
-	fWriteRequested -= request.TotalSize();
+	SetWritePending(request, 0);
 
 	if (firstInQueue && !fWriters.IsEmpty()
 			&& (fBuffer.Writable() > 0 || fShutdown != 0)) {
@@ -626,9 +733,114 @@ UnixFifo::SetBufferCapacity(size_t capacity)
 }
 
 
+/*!	Sets what the \a request will still take from the FIFO. What is there
+	beyond that is Readable() for others.
+*/
+void
+UnixFifo::SetReadPending(UnixRequest& request, off_t size)
+{
+	fReadRequested += size - request.Pending();
+	request.SetPending(size);
+}
+
+
+/*!	Sets what the \a request will still write to the FIFO. */
+void
+UnixFifo::SetWritePending(UnixRequest& request, off_t size)
+{
+	fWriteRequested += size - request.Pending();
+	request.SetPending(size);
+}
+
+
+/*!	If a reader is copying from the buffer without the lock, waits for it.
+	Returns whether that was the case. The lock was released then.
+*/
+bool
+UnixFifo::WaitForReader()
+{
+	if (!fReaderActive)
+		return false;
+
+	_WaitForCopy();
+	return true;
+}
+
+
+/*!	The writer added data, and has not finished yet. If the first reader is
+	waiting, it can start.
+*/
+void
+UnixFifo::DataAdded()
+{
+	if (!fReaderActive && !fReaders.IsEmpty())
+		fReadCondition.NotifyAll();
+}
+
+
+/*!	The reader made space, and has not finished yet. If the first writer is
+	waiting, it can start.
+*/
+void
+UnixFifo::SpaceAdded()
+{
+	if (!fWriterActive && !fWriters.IsEmpty())
+		fWriteCondition.NotifyAll();
+}
+
+
+/*!	Waits until a reader or writer is done with the buffer. This takes as long
+	as copying the data does, like waiting for the lock.
+*/
+void
+UnixFifo::_WaitForCopy()
+{
+	ConditionVariableEntry entry;
+	fCopyCondition.Add(&entry);
+	fCopyWaiters++;
+
+	mutex_unlock(&fLock);
+	entry.Wait();
+	mutex_lock(&fLock);
+
+	fCopyWaiters--;
+}
+
+
+status_t
+UnixFifo::_ReadBuffer(UnixRequest& request)
+{
+	fReaderActive = true;
+	status_t status = fBuffer.Read(*this, request);
+	fReaderActive = false;
+
+	if (fCopyWaiters > 0)
+		fCopyCondition.NotifyAll();
+	return status;
+}
+
+
+status_t
+UnixFifo::_WriteBuffer(UnixRequest& request)
+{
+	fWriterActive = true;
+	status_t status = fBuffer.Write(*this, request);
+	fWriterActive = false;
+
+	if (fCopyWaiters > 0)
+		fCopyCondition.NotifyAll();
+	return status;
+}
+
+
 status_t
 UnixFifo::_Read(UnixRequest& request, bigtime_t timeout)
 {
+	// The first reader may have released the lock while it is copying. It takes
+	// no longer than that, so also those who don't want to wait for data wait.
+	while (timeout == 0 && fReaders.Head() != &request && fReaderActive)
+		_WaitForCopy();
+
 	// wait for the request to reach the front of the queue
 	if (fReaders.Head() != &request && timeout == 0)
 		RETURN_ERROR(B_WOULD_BLOCK);
@@ -681,7 +893,7 @@ UnixFifo::_Read(UnixRequest& request, bigtime_t timeout)
 			RETURN_ERROR(0);
 	}
 
-	RETURN_ERROR(fBuffer.Read(request));
+	RETURN_ERROR(_ReadBuffer(request));
 }
 
 
@@ -739,7 +951,7 @@ UnixFifo::_Write(UnixRequest& request, bigtime_t timeout)
 			RETURN_ERROR(EPIPE);
 
 		// write as much as we can
-		error = fBuffer.Write(request);
+		error = _WriteBuffer(request);
 
 		if (request.BytesTransferred() >= (ssize_t)minimumWrite)
 			break;
@@ -752,6 +964,15 @@ UnixFifo::_Write(UnixRequest& request, bigtime_t timeout)
 status_t
 UnixFifo::_WriteNonBlocking(UnixRequest& request)
 {
+	// (see _Read())
+	while (fWriters.Head() != &request && fWriterActive)
+		_WaitForCopy();
+
+	if (IsWriteShutdown())
+		RETURN_ERROR(UNIX_FIFO_SHUTDOWN);
+	if (IsReadShutdown())
+		RETURN_ERROR(EPIPE);
+
 	// We need to be first in queue and space should be available right now,
 	// otherwise we need to fail.
 	if (fWriters.Head() != &request || fBuffer.Writable() < _MinimumWritableSize(request))
@@ -761,7 +982,12 @@ UnixFifo::_WriteNonBlocking(UnixRequest& request)
 		return 0;
 
 	// Write as much as we can.
-	RETURN_ERROR(fBuffer.Write(request));
+	status_t error = _WriteBuffer(request);
+	if (error == B_OK && request.BytesTransferred() == 0) {
+		// the capacity was reduced meanwhile
+		error = B_WOULD_BLOCK;
+	}
+	RETURN_ERROR(error);
 }
 
 

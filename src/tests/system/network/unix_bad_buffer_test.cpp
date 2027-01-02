@@ -65,9 +65,10 @@ fill(char* buffer, size_t size, int seed)
 	is -1.
 */
 static ssize_t
-send_parts(int socket, const void* first, const void* second, int fd)
+send_parts(int socket, const void* first, const void* second, int fd,
+	size_t part = kPart)
 {
-	iovec vecs[2] = {{(void*)first, kPart}, {(void*)second, kPart}};
+	iovec vecs[2] = {{(void*)first, part}, {(void*)second, part}};
 	char control[CMSG_SPACE(sizeof(int))];
 	memset(control, 0, sizeof(control));
 
@@ -92,9 +93,10 @@ send_parts(int socket, const void* first, const void* second, int fd)
 	it in \a _fd, or -1.
 */
 static ssize_t
-receive_parts(int socket, void* first, void* second, int& _fd)
+receive_parts(int socket, void* first, void* second, int& _fd,
+	size_t part = kPart)
 {
-	iovec vecs[2] = {{first, kPart}, {second, kPart}};
+	iovec vecs[2] = {{first, part}, {second, part}};
 	char control[CMSG_SPACE(sizeof(int))];
 	memset(control, 0, sizeof(control));
 
@@ -254,6 +256,7 @@ test_messages(int type, const char* name)
 }
 
 
+template<size_t Part>
 static void
 test_stream()
 {
@@ -264,31 +267,31 @@ test_stream()
 	}
 
 	int before = sFailures;
-	char buffer[4 * kPart];
-	char expected[2 * kPart];
+	char buffer[4 * Part];
+	char expected[2 * Part];
 	for (int i = 0; i < kRounds && sFailures == before; i++) {
 		int pipes[2];
 		if (!check(make_pipe(pipes), "pipe(): %s", strerror(errno)))
 			break;
 
 		// nothing can be read: an error, and the descriptor is released
-		ssize_t size = send_parts(sockets[0], sUnmapped, sPattern, pipes[1]);
+		ssize_t size = send_parts(sockets[0], sUnmapped, buffer, pipes[1], Part);
 		check(size < 0 && errno == EFAULT,
 			"stream: send of an unreadable buffer: %zd", size);
 
 		// a part can be read: what was sent is what arrives
 		fill(expected, sizeof(expected), i);
-		size = send_parts(sockets[0], expected, sUnmapped, pipes[1]);
-		check(size == (ssize_t)kPart, "stream: send of a readable part: %zd",
+		size = send_parts(sockets[0], expected, sUnmapped, pipes[1], Part);
+		check(size == (ssize_t)Part, "stream: send of a readable part: %zd",
 			size);
 		close(pipes[1]);
-		size = send(sockets[0], expected + kPart, kPart, MSG_DONTWAIT);
-		check(size == (ssize_t)kPart, "stream: send: %zd", size);
+		size = send(sockets[0], expected + Part, Part, MSG_DONTWAIT);
+		check(size == (ssize_t)Part, "stream: send: %zd", size);
 
 		// receive the first part with a buffer that is only partly there
 		int fd;
-		size = receive_parts(sockets[1], buffer, sUnmapped, fd);
-		if (!check(size == (ssize_t)kPart, "stream: received %zd", size))
+		size = receive_parts(sockets[1], buffer, sUnmapped, fd, Part);
+		if (!check(size == (ssize_t)Part, "stream: received %zd", size))
 			break;
 		check(fd >= 0, "stream: descriptor got lost");
 		if (fd >= 0)
@@ -297,16 +300,16 @@ test_stream()
 			"stream: descriptor is still open");
 		close(pipes[0]);
 
-		size = recv(sockets[1], buffer + kPart, sizeof(buffer) - kPart,
+		size = recv(sockets[1], buffer + Part, sizeof(buffer) - Part,
 			MSG_DONTWAIT);
-		check(size == (ssize_t)kPart, "stream: received %zd of the rest", size);
+		check(size == (ssize_t)Part, "stream: received %zd of the rest", size);
 		check(memcmp(buffer, expected, sizeof(expected)) == 0,
 			"stream: other data than sent");
 	}
 
 	close(sockets[0]);
 	close(sockets[1]);
-	printf("stream: %s\n", sFailures == before ? "ok" : "FAILED");
+	printf("stream (%zu bytes): %s\n", Part, sFailures == before ? "ok" : "FAILED");
 }
 
 
@@ -326,7 +329,9 @@ main()
 
 	test_messages(SOCK_DGRAM, "datagram");
 	test_messages(SOCK_SEQPACKET, "seqpacket");
-	test_stream();
+	test_stream<kPart>();
+	// Commit a whole 16 KiB copy and a partial one before the fault.
+	test_stream<16384 + 4096>();
 
 	printf("%s\n", sFailures == 0 ? "PASSED" : "FAILED");
 	return sFailures == 0 ? 0 : 1;

@@ -33,6 +33,8 @@ enum class UnixFifoType {
 
 struct ring_buffer;
 
+class UnixFifo;
+
 class UnixRequest : public DoublyLinkedListLinkImpl<UnixRequest> {
 public:
 	UnixRequest(const iovec* vecs, size_t count,
@@ -44,6 +46,9 @@ public:
 	off_t BytesRemaining() const	{ return fTotalSize - fBytesTransferred; }
 
 	void AddBytesTransferred(size_t size);
+	void TakeBackBytesTransferred(size_t size)
+		{ fBytesTransferred -= size; }
+		// what could not be queued in the end; the request is over then
 	bool GetCurrentChunk(void*& data, size_t& size);
 
 	ancillary_data_container* AncillaryData() const	 { return fAncillaryData; }
@@ -54,12 +59,17 @@ public:
 	struct sockaddr_storage* Address() const	{ return fAddress; }
 	bool IsClone() const			{ return fClone; }
 
+	off_t Pending() const			{ return fPending; }
+	void SetPending(off_t pending)	{ fPending = pending; }
+		// how much of the FIFO's data or space the request still lays claim to
+
 private:
 	const iovec*					fVecs;
 	size_t							fVecCount;
 	ancillary_data_container*		fAncillaryData;
 	off_t							fTotalSize;
 	off_t							fBytesTransferred;
+	off_t							fPending;
 	size_t							fVecIndex;
 	size_t							fVecOffset;
 	struct sockaddr_storage*		fAddress;
@@ -75,14 +85,17 @@ public:
 	size_t	Readable() const;
 	size_t	Writable() const;
 
-	status_t Read(UnixRequest& request);
-	status_t Write(UnixRequest& request);
+	status_t Read(UnixFifo& fifo, UnixRequest& request);
+	status_t Write(UnixFifo& fifo, UnixRequest& request);
 
 	size_t Capacity() const				{ return fCapacity; }
 	status_t SetCapacity(size_t capacity);
 
 private:
-	size_t _PrepareWrite(size_t size);
+	size_t _PrepareWrite(UnixFifo& fifo, size_t size);
+	status_t _CopyFrom(size_t position, uint8* data, size_t size);
+	status_t _CopyTo(size_t position, const uint8* data, size_t size);
+	void _AdvanceAncillaryData(size_t bytes, UnixRequest* request);
 
 private:
 	struct AncillaryDataEntry : DoublyLinkedListLinkImpl<AncillaryDataEntry> {
@@ -147,6 +160,13 @@ public:
 
 	status_t SetBufferCapacity(size_t capacity);
 
+	// for UnixBufferQueue, while it is reading or writing
+	void SetReadPending(UnixRequest& request, off_t size);
+	void SetWritePending(UnixRequest& request, off_t size);
+	bool WaitForReader();
+	void DataAdded();
+	void SpaceAdded();
+
 private:
 	typedef DoublyLinkedList<UnixRequest> RequestList;
 
@@ -154,6 +174,9 @@ private:
 	status_t _Read(UnixRequest& request, bigtime_t timeout);
 	status_t _Write(UnixRequest& request, bigtime_t timeout);
 	status_t _WriteNonBlocking(UnixRequest& request);
+	status_t _ReadBuffer(UnixRequest& request);
+	status_t _WriteBuffer(UnixRequest& request);
+	void _WaitForCopy();
 	size_t _MinimumWritableSize(const UnixRequest& request) const;
 
 private:
@@ -167,6 +190,14 @@ private:
 	ConditionVariable	fWriteCondition;
 	uint32				fShutdown;
 	UnixFifoType		fType;
+
+	// The first reader and the first writer may release the lock while they
+	// copy. Until they are done, they own the buffer's data they announced to
+	// take, and its free space, respectively.
+	bool				fReaderActive;
+	bool				fWriterActive;
+	int32				fCopyWaiters;
+	ConditionVariable	fCopyCondition;
 };
 
 
