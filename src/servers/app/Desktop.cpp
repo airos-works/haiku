@@ -30,6 +30,7 @@
 #include <syslog.h>
 #include <unistd.h>
 
+#include <typeinfo>
 #include <vector>
 
 #include <Debug.h>
@@ -45,6 +46,7 @@
 #include <Roster.h>
 #include <usb/USB_hid.h>
 
+#include <AutoLocker.h>
 #include <DeskbarPrivate.h>
 #include <PrivateScreen.h>
 #include <ServerProtocol.h>
@@ -164,6 +166,8 @@ public:
 		int32* _viewToken, BMessage* latestMouseMoved);
 
 private:
+	bool		_TryHover(BPoint where, int32 modifiers, EventTarget** _target,
+					int32* _viewToken);
 	void		_SetHistoryArea(Window* window, BPoint where,
 					EventTarget* target, int32 viewToken);
 
@@ -398,6 +402,89 @@ MouseFilter::_SetHistoryArea(Window* window, BPoint where, EventTarget* target,
 }
 
 
+// With the desktop read-locked, handle the common case where the view,
+// cursor and focus all stay the same. The write-locked path handles every
+// transition, including moves over the decorator and mouse capture.
+bool
+MouseFilter::_TryHover(BPoint where, int32 modifiers, EventTarget** _target,
+	int32* _viewToken)
+{
+	Desktop& desktop = *fDesktop;
+	if (desktop.fMouseEventWindow != NULL || desktop.fLockedFocusWindow != NULL
+		|| desktop.fWindowDrags != 0 || desktop.fLastMouseButtons != 0
+		|| desktop.fViewUnderMouse == B_NULL_TOKEN
+		|| desktop.fSettings->FocusFollowsMouse()) {
+		return false;
+	}
+
+	// Stack & Tile has empty MouseMoved() and MouseEvent() hooks. Other
+	// listeners may need to make changes under the write lock.
+	const DesktopListenerDLList& listeners = desktop.GetDesktopListenerList();
+	if (listeners.First() != &desktop.fStackAndTile
+		|| listeners.GetNext(&desktop.fStackAndTile) != NULL) {
+		return false;
+	}
+
+	Compositor* compositor = desktop.GetCompositor();
+	if (compositor != NULL && (compositor->Overview().Active()
+		|| compositor->DesktopShown())) {
+		return false;
+	}
+
+	// Don't sample the pixels of other windows while they can be drawing.
+	// If another window could cover the point, do a full hit test instead.
+	Window* window = desktop.CurrentWindows().LastWindow();
+	while (window != NULL && (!window->IsVisible()
+		|| !window->VisibleRegion().Contains(where))) {
+		window = window->PreviousWindow(desktop.fCurrentWorkspace);
+	}
+	if (window == NULL || window != desktop.fWindowUnderMouse)
+		return false;
+
+	// The window thread can change its view tree under the same desktop
+	// read lock. It takes its own lock first, so never wait here.
+	ServerWindow* server = window->ServerWindow();
+	if (server->LockWithTimeout(0) != B_OK)
+		return false;
+
+	BPrivate::AutoLocker<ServerWindow> windowLocker(server, true);
+	if (!window->ShapeContains(where) || window->StackedWindowAt(where) != window
+		|| !window->CanSkipMouseMoved(modifiers)) {
+		return false;
+	}
+
+	// View::MouseMoved() is empty. WorkspacesView overrides it.
+	View* view = window->ViewAt(where);
+	if (view == NULL || typeid(*view) != typeid(View)
+		|| view->Token() != desktop.fViewUnderMouse) {
+		return false;
+	}
+
+	// A view cursor changes under the desktop write lock. The application
+	// cursor can change separately under the cursor manager lock.
+	ServerApp* app = server->App();
+	if (app->ViewCursor() != view->Cursor()
+		|| desktop.fCursorManager.LockWithTimeout(0) != B_OK) {
+		return false;
+	}
+	ServerCursor* cursor = app->CurrentCursor();
+	if (cursor == NULL)
+		cursor = desktop.fCursorManager.GetCursor(B_CURSOR_ID_SYSTEM_DEFAULT);
+	bool sameCursor = cursor == desktop.fCursor;
+	desktop.fCursorManager.Unlock();
+	if (!sameCursor)
+		return false;
+
+	*_target = &window->EventTarget();
+	*_viewToken = view->Token();
+	_SetHistoryArea(window, where, *_target, *_viewToken);
+
+	BAutolock locker(desktop.fMouseStateLock);
+	desktop.fLastMousePosition = where;
+	return true;
+}
+
+
 filter_result
 MouseFilter::Filter(BMessage* message, EventTarget** _target, int32* _viewToken,
 	BMessage* latestMouseMoved)
@@ -423,6 +510,16 @@ MouseFilter::Filter(BMessage* message, EventTarget** _target, int32* _viewToken,
 		return B_DISPATCH_MESSAGE;
 	}
 	fHistoryTarget = NULL;
+
+	if (message->what == B_MOUSE_MOVED && buttons == 0
+		&& (latestMouseMoved == NULL || latestMouseMoved == message)
+		&& fDesktop->LockSingleWindow()) {
+		bool handled = _TryHover(where, message->FindInt32("modifiers"),
+			_target, _viewToken);
+		fDesktop->UnlockSingleWindow();
+		if (handled)
+			return B_DISPATCH_MESSAGE;
+	}
 
 	if (!fDesktop->LockAllWindows())
 		return B_DISPATCH_MESSAGE;
@@ -624,7 +721,8 @@ Desktop::Desktop(uid_t userID, const char* targetScreen)
 
 	fFocus(NULL),
 	fFront(NULL),
-	fBack(NULL)
+	fBack(NULL),
+	fMouseStateLock("last mouse state")
 {
 	fCursorRenderScale = 100;
 	memset(fLastWorkspaceFocus, 0, sizeof(fLastWorkspaceFocus));
@@ -1031,8 +1129,11 @@ Desktop::SetLastMouseState(const BPoint& position, int32 buttons,
 	Window* windowUnderMouse)
 {
 	// The all-window-lock is write-locked.
-	fLastMousePosition = position;
-	fLastMouseButtons = buttons;
+	{
+		BAutolock locker(fMouseStateLock);
+		fLastMousePosition = position;
+		fLastMouseButtons = buttons;
+	}
 
 	if (fLastMouseButtons == 0 && fLockedFocusWindow) {
 		fLockedFocusWindow = NULL;
@@ -1045,6 +1146,7 @@ Desktop::SetLastMouseState(const BPoint& position, int32 buttons,
 void
 Desktop::GetLastMouseState(BPoint* position, int32* buttons) const
 {
+	BAutolock locker(fMouseStateLock);
 	*position = fLastMousePosition;
 	*buttons = fLastMouseButtons;
 }

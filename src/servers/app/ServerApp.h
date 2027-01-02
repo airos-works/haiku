@@ -68,6 +68,7 @@ public:
 
 			void				SetCurrentCursor(ServerCursor* cursor);
 			ServerCursor*		CurrentCursor() const;
+			ServerCursor*		ViewCursor() const { return fViewCursor.Get(); }
 
 			team_id				ClientTeam() const { return fClientTeam; }
 

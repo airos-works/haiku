@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <new>
 #include <stdio.h>
+#include <typeinfo>
 
 #include <Debug.h>
 
@@ -44,6 +45,7 @@
 #include "MessagePrivate.h"
 #include "PortLink.h"
 #include "RoundedDecorator.h"
+#include "SATDecorator.h"
 #include "ServerApp.h"
 #include "ServerWindow.h"
 #include "WindowBehaviour.h"
@@ -1525,6 +1527,23 @@ Window::MouseUp(BMessage* message, BPoint where, int32* _viewToken)
 		*_viewToken = view->Token();
 		view->MouseUp(message, where);
 	}
+}
+
+
+// Only the two built-in behaviours have a known no-op path. A decorator
+// add-on can implement its own hover actions, even inside a window.
+bool
+Window::CanSkipMouseMoved(int32 modifiers) const
+{
+	WindowBehaviour* behaviour = fWindowBehaviour.Get();
+	if (behaviour == NULL
+		|| (typeid(*behaviour) != typeid(DefaultWindowBehaviour)
+			&& typeid(*behaviour) != typeid(SATWindowBehaviour))) {
+		return false;
+	}
+
+	DefaultWindowBehaviour* standard = static_cast<DefaultWindowBehaviour*>(behaviour);
+	return !standard->NeedsMouseMoved(modifiers);
 }
 
 

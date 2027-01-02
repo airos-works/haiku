@@ -10,3 +10,8 @@ Application ViewTransit :
 	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 ;
 
+
+SimpleTest HoverTargetTest :
+	HoverTargetTest.cpp
+	: be game [ TargetLibsupc++ ]
+;

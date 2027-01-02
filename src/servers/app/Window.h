@@ -319,6 +319,7 @@ public:
 									ClickTarget& _clickTarget);
 			void				MouseUp(BMessage* message, BPoint where,
 									int32* _viewToken);
+			bool				CanSkipMouseMoved(int32 modifiers) const;
 			void				MouseMoved(BMessage* message, BPoint where,
 									int32* _viewToken, bool isLatestMouseMoved,
 									bool isFake);

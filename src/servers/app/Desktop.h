@@ -416,6 +416,7 @@ private:
 									bool moveFocusWindow = false);
 
 private:
+	friend class MouseFilter;
 	friend class DesktopSettings;
 	friend class LockedDesktopSettings;
 
@@ -489,6 +490,8 @@ private:
 			bigtime_t			fBufferRetryAt = B_INFINITE_TIMEOUT;
 			bigtime_t			fWindowMoveAt = 0;
 									// the wake asked for, 0: none
+	// Hover and GetLastMouseState() can overlap under the desktop read lock.
+	mutable	BLocker				fMouseStateLock;
 };
 
 #endif	// DESKTOP_H

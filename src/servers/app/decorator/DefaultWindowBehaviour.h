@@ -43,6 +43,9 @@ public:
 	virtual	void				ModifiersChanged(int32 modifiers);
 	virtual	void				PendingMouseMove();
 
+			bool				NeedsMouseMoved(int32 modifiers) const
+									{ return fState.IsSet() || _IsWindowModifier(modifiers); }
+
 protected:
 	virtual bool				AlterDeltaForSnap(Window* window, BPoint& delta,
 									bigtime_t now);
