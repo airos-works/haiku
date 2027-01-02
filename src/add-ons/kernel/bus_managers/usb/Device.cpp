@@ -985,7 +985,7 @@ Device::RegisterNode(device_node *parent)
 		}
 	}
 
-	BStackOrHeapArray<device_attr, 16> attrs(deviceAttrTotal + 4 + 5);
+	BStackOrHeapArray<device_attr, 16> attrs(deviceAttrTotal + 4 + 5 + 1);
 	attrs[0] = { B_DEVICE_BUS, B_STRING_TYPE, { .string = "usb" } };
 
 	// location
@@ -1061,6 +1061,36 @@ Device::RegisterNode(device_node *parent)
 				attrCount++;
 			}
 		}
+	}
+
+	// Registration runs driver initialization under the device manager
+	// lock. Get the number of units needed to publish the disk nodes now,
+	// before taking that lock. Single-unit devices may stall GET_MAX_LUN.
+	uint8 maxLUNs[256] = {};
+	size_t length = 0;
+	if (fCurrentConfiguration != NULL) {
+		for (size_t i = 0; i < fCurrentConfiguration->interface_count; i++) {
+			const usb_interface_info* interface
+				= fCurrentConfiguration->interface[i].active;
+			if (interface == NULL
+				|| interface->descr->interface_class != USB_MASS_STORAGE_DEVICE_CLASS
+				|| interface->descr->interface_protocol != 0x50) {
+				continue;
+			}
+			uint8 number = interface->descr->interface_number;
+			uint8 last = 0;
+			size_t actual = 0;
+			if (fDefaultPipe->SendRequest(USB_REQTYPE_INTERFACE_IN | USB_REQTYPE_CLASS,
+					USB_MASSBULK_REQUEST_GET_MAX_LUN, 0, number, 1, &last, 1,
+					&actual) == B_OK && actual == 1 && last > 0 && last <= 15) {
+				maxLUNs[number] = last;
+				length = max_c(length, (size_t)number + 1);
+			}
+		}
+	}
+	if (length != 0) {
+		attrs[attrCount++] = { USB_DEVICE_MAX_LUNS, B_RAW_TYPE,
+			{ .raw = { maxLUNs, length } } };
 	}
 
 	attrs[attrCount].name = NULL;

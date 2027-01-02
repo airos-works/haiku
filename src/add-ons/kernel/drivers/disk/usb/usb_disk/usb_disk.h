@@ -11,6 +11,7 @@
 
 #include <util/DoublyLinkedList.h>
 
+#include <condition_variable.h>
 #include <lock.h>
 #include <USB3.h>
 #include <device_manager.h>
@@ -40,6 +41,8 @@ typedef struct disk_device_s {
 
 	usb_device		device;
 	bool			removed;
+	bool			control_pending;
+	ConditionVariable removal;
 	uint32			open_count;
 	recursive_lock	io_lock;
 	mutex			lock;
@@ -87,6 +90,7 @@ struct device_lun_s {
 	disk_device*	device;
 	char			name[32];
 	uint8			logical_unit_number;
+	bool			initialized;
 
 	IOScheduler*	io_scheduler;
 	bool			should_sync;

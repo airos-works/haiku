@@ -112,7 +112,6 @@ static const char *kCardReaderNames[] = {
 static void	usb_disk_callback(void* cookie, status_t status, void* data, size_t actualLength);
 static status_t	usb_disk_do_io(void* cookie, IOOperation* operation);
 
-uint8		usb_disk_get_max_lun(disk_device* device);
 void		usb_disk_reset_recovery(disk_device* device, err_act* _action);
 status_t	usb_disk_receive_csw(disk_device* device,
 				usb_massbulk_command_status_wrapper* status);
@@ -132,6 +131,7 @@ status_t	usb_disk_synchronize(device_lun* lun, bool force);
 
 disk_device_s::disk_device_s()
 	:
+	control_pending(false),
 	notify(-1),
 	command_status(B_OK),
 	command_length(0),
@@ -142,6 +142,7 @@ disk_device_s::disk_device_s()
 {
 	recursive_lock_init(&io_lock, "usb_disk i/o lock");
 	mutex_init(&lock, "usb_disk device lock");
+	removal.Init(this, "usb_disk removal");
 }
 
 
@@ -185,35 +186,17 @@ usb_disk_mass_storage_reset(disk_device* device)
 }
 
 
-uint8
-usb_disk_get_max_lun(disk_device* device)
-{
-	ASSERT_LOCKED_RECURSIVE(&device->io_lock);
-
-	uint8 result = 0;
-	size_t actualLength = 0;
-
-	// devices that do not support multiple LUNs may stall this request
-	if (gUSBModule->send_request(device->device, USB_REQTYPE_INTERFACE_IN | USB_REQTYPE_CLASS,
-		USB_MASSBULK_REQUEST_GET_MAX_LUN, 0x0000, device->interface, 1, &result, &actualLength)
-			!= B_OK || actualLength != 1) {
-		return 0;
-	}
-
-	if (result > MAX_LOGICAL_UNIT_NUMBER) {
-		// invalid max lun
-		return 0;
-	}
-
-	return result;
-}
-
-
 static void
-usb_disk_clear_halt(usb_pipe pipe)
+usb_disk_clear_halt(disk_device* device, usb_pipe pipe)
 {
+	if (device->removed)
+		return;
 	gUSBModule->cancel_queued_transfers(pipe);
+	device->control_pending = true;
+	mutex_unlock(&device->lock);
 	gUSBModule->clear_feature(pipe, USB_FEATURE_ENDPOINT_HALT);
+	mutex_lock(&device->lock);
+	device->control_pending = false;
 }
 
 
@@ -226,13 +209,19 @@ usb_disk_reset_recovery(disk_device* device, err_act* _action)
 	if (device->removed)
 		return;
 
+	// Keep the I/O lock for the whole recovery, but let a removal
+	// through while a control transfer is waiting for the device.
+	device->control_pending = true;
+	mutex_unlock(&device->lock);
 	usb_disk_mass_storage_reset(device);
-	usb_disk_clear_halt(device->bulk_in);
-	usb_disk_clear_halt(device->bulk_out);
+	mutex_lock(&device->lock);
+	device->control_pending = false;
+	usb_disk_clear_halt(device, device->bulk_in);
+	usb_disk_clear_halt(device, device->bulk_out);
 	if (device->is_ufi)
-		usb_disk_clear_halt(device->interrupt);
+		usb_disk_clear_halt(device, device->interrupt);
 
-	if (_action != NULL)
+	if (!device->removed && _action != NULL)
 		*_action = err_act_retry;
 }
 
@@ -250,6 +239,9 @@ struct transfer_data {
 static status_t
 usb_disk_transfer_data(disk_device* device, bool directionIn, const transfer_data& data)
 {
+	if (device->removed)
+		return B_DEV_NOT_READY;
+
 	usb_pipe pipe = directionIn ? device->bulk_in : device->bulk_out;
 	status_t result;
 	if (data.physical) {
@@ -416,6 +408,9 @@ usb_disk_callback_interrupt(void* cookie, int32 status, void* data, size_t dataL
 static status_t
 receive_csw_interrupt(disk_device* device, interrupt_status_wrapper* status)
 {
+	if (device->removed)
+		return B_DEV_NOT_READY;
+
 	TRACE("Waiting for result...\n");
 
 	status_t result = gUSBModule->queue_interrupt(device->interrupt,
@@ -496,9 +491,15 @@ usb_disk_operation_interrupt(device_lun* lun, uint8* operation,
 
 	// Step 1 : send the SCSI operation as a class specific request
 	size_t actualLength = 12;
+	device->control_pending = true;
+	mutex_unlock(&device->lock);
 	status_t result = gUSBModule->send_request(device->device,
 		USB_REQTYPE_CLASS | USB_REQTYPE_INTERFACE_OUT, 0 /*request*/,
 		0 /*value*/, device->interface /*index*/, 12, operation, &actualLength);
+	mutex_lock(&device->lock);
+	device->control_pending = false;
+	if (device->removed)
+		return B_DEV_NOT_READY;
 
 	if (result != B_OK || actualLength != 12) {
 		TRACE("Command stage: wrote %ld bytes (error: %s)\n",
@@ -527,7 +528,7 @@ usb_disk_operation_interrupt(device_lun* lun, uint8* operation,
 			// sending or receiving of the data failed
 			if (device->status == B_DEV_STALLED) {
 				TRACE("stall while transfering data\n");
-				usb_disk_clear_halt(directionIn ? device->bulk_in : device->bulk_out);
+				usb_disk_clear_halt(device, directionIn ? device->bulk_in : device->bulk_out);
 			} else {
 				TRACE_ALWAYS("sending or receiving of the data failed\n");
 				usb_disk_reset_recovery(device, _action);
@@ -545,7 +546,7 @@ usb_disk_operation_interrupt(device_lun* lun, uint8* operation,
 			// REQUEST SENSE, which decides the result. The status bytes are
 			// not used.
 			TRACE("stall on the status interrupt\n");
-			usb_disk_clear_halt(device->interrupt);
+			usb_disk_clear_halt(device, device->interrupt);
 			result = B_OK;
 		}
 
@@ -624,6 +625,9 @@ usb_disk_operation_bulk(device_lun* lun, uint8* operation, size_t operationLengt
 		return result;
 	}
 
+	if (device->removed)
+		return B_DEV_NOT_READY;
+
 	if (device->command_status != B_OK || device->command_length
 			!= sizeof(usb_massbulk_command_block_wrapper)) {
 		// sending the command block wrapper failed
@@ -649,7 +653,7 @@ usb_disk_operation_bulk(device_lun* lun, uint8* operation, size_t operationLengt
 			// sending or receiving of the data failed
 			if (device->status == B_DEV_STALLED) {
 				TRACE("stall while transfering data\n");
-				usb_disk_clear_halt(directionIn ? device->bulk_in : device->bulk_out);
+				usb_disk_clear_halt(device, directionIn ? device->bulk_in : device->bulk_out);
 			} else if (device->status == B_OK) {
 				// The device ended the data stage early with a short packet.
 				// The Bulk-Only Transport allows this (see the Hi/Ho cases in
@@ -674,7 +678,9 @@ usb_disk_operation_bulk(device_lun* lun, uint8* operation, size_t operationLengt
 	result = receive_csw_bulk(device, &status);
 	if (result != B_OK) {
 		// in case of a stall or error clear the stall and try again
-		usb_disk_clear_halt(device->bulk_in);
+		usb_disk_clear_halt(device, device->bulk_in);
+		if (device->removed)
+			return B_DEV_NOT_READY;
 		result = receive_csw_bulk(device, &status);
 	}
 
@@ -758,6 +764,8 @@ static status_t
 usb_disk_operation_once(device_lun* lun, uint8* operation, size_t operationLength,
 	const transfer_data& data, size_t* dataLength, bool directionIn, err_act* _action)
 {
+	if (lun->device->removed)
+		return B_DEV_NOT_READY;
 	if (lun->device->is_ufi) {
 		return usb_disk_operation_interrupt(lun, operation,
 			data, dataLength, directionIn, _action);
@@ -1148,6 +1156,8 @@ usb_disk_inquiry(device_lun* lun)
 	status_t result = B_ERROR;
 	err_act action = err_act_ok;
 	for (uint32 tries = 0; tries < 3; tries++) {
+		if (lun->device->removed)
+			return B_DEV_NOT_READY;
 		// a failed try leaves dataLength at the bytes received
 		dataLength = sizeof(scsi_inquiry_6_parameter);
 		result = usb_disk_operation(lun, commandBlock, 6, &parameter,
@@ -1492,6 +1502,8 @@ usb_disk_attach(device_node* node, usb_device newDevice, void** cookie)
 {
 	TRACE("device_added(0x%08" B_PRIx32 ")\n", newDevice);
 	disk_device* device = new(std::nothrow) disk_device;
+	if (device == NULL)
+		return B_NO_MEMORY;
 	recursive_lock_lock(&device->io_lock);
 	mutex_lock(&device->lock);
 
@@ -1600,23 +1612,34 @@ usb_disk_attach(device_node* node, usb_device newDevice, void** cookie)
 		}
 	}
 
-	device->lun_count = usb_disk_get_max_lun(device) + 1;
-	device->luns = (device_lun**)malloc(device->lun_count * sizeof(device_lun*));
-	for (uint8 i = 0; i < device->lun_count; i++)
-		device->luns[i] = NULL;
+	device->lun_count = 1;
+	const void* maxLUNs;
+	size_t length;
+	if (gDeviceManager->get_attr_raw(node, USB_DEVICE_MAX_LUNS, &maxLUNs,
+			&length, true) == B_OK && device->interface < length) {
+		uint8 last = ((const uint8*)maxLUNs)[device->interface];
+		if (last <= MAX_LOGICAL_UNIT_NUMBER)
+			device->lun_count = last + 1;
+	}
 
-	status_t result = B_OK;
+	device->luns = (device_lun**)calloc(device->lun_count, sizeof(device_lun*));
+	if (device->luns == NULL) {
+		delete device;
+		return B_NO_MEMORY;
+	}
 
 	TRACE_ALWAYS("device reports a lun count of %d\n", device->lun_count);
 	for (uint8 i = 0; i < device->lun_count; i++) {
 		// create the individual luns present on this device
 		device_lun* lun = (device_lun*)malloc(sizeof(device_lun));
 		if (lun == NULL) {
-			result = B_NO_MEMORY;
-			break;
+			device->lun_count = i;
+			usb_disk_free_device_and_luns(device);
+			return B_NO_MEMORY;
 		}
 
 		device->luns[i] = lun;
+		lun->initialized = false;
 		lun->device = device;
 		lun->logical_unit_number = i;
 		lun->should_sync = false;
@@ -1637,53 +1660,6 @@ usb_disk_attach(device_node* node, usb_device newDevice, void** cookie)
 		memset(lun->product_revision, 0, sizeof(lun->product_revision));
 
 		usb_disk_reset_capacity(lun);
-
-		// initialize this lun
-		result = usb_disk_inquiry(lun);
-
-		if (device->is_ufi) {
-			// Reset the device
-			// If we don't do it all the other commands except inquiry and send
-			// diagnostics will be stalled.
-			result = usb_disk_send_diagnostic(lun);
-		}
-
-		// (Not if the inquiry failed: the device is given up below whatever
-		// it answers now. The device manager is locked meanwhile, and a
-		// device that was pulled lets every command time out.)
-		err_act action = err_act_ok;
-		for (uint32 tries = 0; result == B_OK && tries < 8; tries++) {
-			TRACE("usb lun %" B_PRIu8 " inquiry attempt %" B_PRIu32 " begin\n",
-				i, tries);
-			status_t ready = usb_disk_test_unit_ready(lun, &action);
-			if (ready == B_OK || ready == B_DEV_NO_MEDIA || ready == B_DEV_MEDIA_CHANGED) {
-				TRACE("usb lun %" B_PRIu8 " ready. %s\n",
-					i, ready == B_DEV_NO_MEDIA ? " (no media inserted)" : "");
-				break;
-			}
-
-			TRACE("usb lun %" B_PRIu8 " inquiry attempt %" B_PRIu32 " failed\n",
-				i, tries);
-			if (action != err_act_retry && action != err_act_many_retries)
-				break;
-			bigtime_t snoozeTime = 1000000 * tries;
-			TRACE("snoozing %" B_PRIu64 " microseconds for usb lun\n",
-				snoozeTime);
-			snooze(snoozeTime);
-		}
-
-		if (result != B_OK)
-			break;
-	}
-
-	if (result != B_OK) {
-		TRACE_ALWAYS("failed to initialize logical units: %s\n",
-			strerror(result));
-
-		if (device->is_ufi)
-			gUSBModule->cancel_queued_transfers(device->interrupt);
-		usb_disk_free_device_and_luns(device);
-		return result;
 	}
 
 	mutex_unlock(&device->lock);
@@ -1701,18 +1677,21 @@ usb_disk_device_removed(void* cookie)
 {
 	TRACE("device_removed(0x%p)\n", cookie);
 	disk_device* device = (disk_device*)cookie;
-	mutex_lock(&device->lock);
+	MutexLocker locker(device->lock);
+	if (device->removed)
+		return;
 
 	for (uint8 i = 0; i < device->lun_count; i++)
 		device->luns[i]->media_present = false;
 
 	device->removed = true;
+	device->removal.NotifyAll();
+	if (device->control_pending)
+		gUSBModule->cancel_queued_requests(device->device);
 	gUSBModule->cancel_queued_transfers(device->bulk_in);
 	gUSBModule->cancel_queued_transfers(device->bulk_out);
 	if (device->is_ufi)
 		gUSBModule->cancel_queued_transfers(device->interrupt);
-
-	mutex_unlock(&device->lock);
 }
 
 
@@ -1931,6 +1910,45 @@ usb_disk_keep_bus_running(disk_device* device, bool keepRunning)
 }
 
 
+/*!	Called with both locks held on first open. devfs has acquired a
+	reference to the driver and released the device manager lock by now.
+	A removal can cancel pending transfers and stop further retries.
+*/
+static status_t
+usb_disk_init_lun(device_lun* lun)
+{
+	disk_device* device = lun->device;
+	status_t result = usb_disk_inquiry(lun);
+	if (device->is_ufi && !device->removed) {
+		// Other commands on a floppy stall until SEND DIAGNOSTIC.
+		result = usb_disk_send_diagnostic(lun);
+	}
+	if (result != B_OK)
+		return result;
+
+	for (uint32 tries = 0; tries < 8 && !device->removed; tries++) {
+		err_act action = err_act_ok;
+		status_t ready = usb_disk_test_unit_ready(lun, &action);
+		if (ready == B_OK || ready == B_DEV_NO_MEDIA || ready == B_DEV_MEDIA_CHANGED
+			|| (action != err_act_retry && action != err_act_many_retries)) {
+			break;
+		}
+		if (tries < 7 && tries > 0 && !device->removed) {
+			ConditionVariableEntry entry;
+			device->removal.Add(&entry);
+			mutex_unlock(&device->lock);
+			entry.Wait(B_RELATIVE_TIMEOUT, 1000000 * tries);
+			mutex_lock(&device->lock);
+		}
+	}
+
+	if (device->removed)
+		return B_DEV_NOT_READY;
+	lun->initialized = true;
+	return B_OK;
+}
+
+
 static status_t
 usb_disk_open(void* deviceCookie, const char* path, int flags, void** _cookie)
 {
@@ -1960,6 +1978,19 @@ usb_disk_open(void* deviceCookie, const char* path, int flags, void** _cookie)
 			// found the matching device/lun
 			if (device->removed)
 				return B_ERROR;
+
+			if (!lun->initialized) {
+				locker.Unlock();
+				RecursiveLocker ioLocker(device->io_lock);
+				locker.Lock();
+				if (device->removed)
+					return B_DEV_NOT_READY;
+				if (!lun->initialized) {
+					status_t status = usb_disk_init_lun(lun);
+					if (status != B_OK)
+						return status;
+				}
+			}
 
 			if (device->open_count++ == 0)
 				usb_disk_keep_bus_running(device, true);

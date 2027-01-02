@@ -10,6 +10,8 @@
 #define USB_DEVICE_CLASS "usb/class"
 #define USB_DEVICE_SUBCLASS "usb/subclass"
 #define USB_DEVICE_PROTOCOL "usb/protocol"
+#define USB_DEVICE_MAX_LUNS "usb/max_luns"
+	// Raw bytes indexed by interface number, absent entries mean LUN 0 only.
 
 
 #endif	/* _BUS_USB_H */
