@@ -102,10 +102,8 @@ main(stage2_args *args)
 	if (bootVolume.IsValid()) {
 		// we got a volume to boot from!
 
-		// TODO: fix for riscv64
-#ifndef __riscv
 		load_driver_settings(args, bootVolume.RootDirectory());
-#endif
+
 		status_t status;
 		while ((status = load_kernel(args, bootVolume)) < B_OK) {
 			// loading the kernel failed, so let the user choose another

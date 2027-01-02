@@ -83,6 +83,20 @@ One CPU and 1 GiB by default, as the R-01. OpenSBI is QEMU's, U-Boot
 attribute extension, so QEMU says nothing about the R-01 beyond the generic
 kernel and the loader's CPU check.
 
+### Checking early kernel settings
+
+The loader reads `home/config/settings/kernel/drivers/kernel` on the BFS
+volume before starting the kernel. When testing a new setting, update the
+EFI loader on partition 1 as well as the kernel on partition 2. Older
+RISC-V loaders skipped this directory.
+
+To check [#692](https://github.com/airos-works/haiku/issues/692) in a
+disposable image, add `free_page_tables true` to that file. Boot with
+`CPUS=4 MEMORY=4096 SERIAL=serial.log tools/riscv64/qemu-run.sh airos-riscv64.img`
+and look for `free empty page tables` in the kernel log. Repeat without the
+line and check that the message is absent. The option remains off by default
+pending tests on physical CPUs.
+
 ## ClockworkPi uConsole and DevTerm R-01 (Allwinner D1)
 
 The R-01 core module: one T-Head C906 (RV64IMAFDCVU, 1 GHz; its vector
