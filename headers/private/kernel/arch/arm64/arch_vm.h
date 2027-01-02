@@ -9,6 +9,8 @@
 #define PAGE_SHIFT		12
 
 
+extern bool gArm64Erratum2441007;
+
 bool flush_va_if_accessed(uint64_t pte, addr_t va, int asid);
 
 #ifdef __cplusplus

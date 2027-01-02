@@ -69,13 +69,29 @@ free_asid(size_t asid)
 }
 
 
+/*!	Arm SDEN-859338 v16, erratum 2441007. A store on another CPU
+	can outlive the DSB completing an invalidation during break-before-make.
+	One further broadcast TLBI and DSB covers the entire preceding batch.
+	The extra invalidation need not name the original page or ASID.
+*/
+static inline void
+complete_broadcast_tlbi()
+{
+	arm64_dsb(ish);
+	if (gArm64Erratum2441007) {
+		asm volatile("tlbi vale1is, xzr" ::: "memory");
+		arm64_dsb(ish);
+	}
+	arm64_isb();
+}
+
+
 static void
 flush_tlb_whole_asid(uint64_t asid)
 {
 	arm64_dsb(ishst);
 	asm("tlbi aside1is, %0" ::"r"(asid << 48));
-	arm64_dsb(ish);
-	arm64_isb();
+	complete_broadcast_tlbi();
 }
 
 
@@ -615,13 +631,11 @@ flush_va_if_accessed(uint64_t pte, addr_t va, int asid)
 		// Flush from all address spaces
 		arm64_dsb(ishst); // Ensure PTE write completed
 		asm("tlbi vaae1is, %0" ::"r"(((va >> 12) & kTLBIMask)));
-		arm64_dsb(ish); // Wait for TLB flush to complete
-		arm64_isb();
+		complete_broadcast_tlbi();
 	} else if (asid != -1) {
 		arm64_dsb(ishst); // Ensure PTE write completed
 		asm("tlbi vae1is, %0" ::"r"(((va >> 12) & kTLBIMask) | (uint64_t(asid) << 48)));
-		arm64_dsb(ish); // Wait for TLB flush to complete
-		arm64_isb();
+		complete_broadcast_tlbi();
 		return true;
 	}
 
@@ -709,8 +723,7 @@ VMSAv8TLBBatch::Complete()
 		asm volatile("tlbi vmalle1is" ::: "memory");
 	else if (asid != -1)
 		asm volatile("tlbi aside1is, %0" :: "r"(uint64_t(asid) << 48) : "memory");
-	arm64_dsb(ish);
-	arm64_isb();
+	complete_broadcast_tlbi();
 
 	fTotal = 0;
 	fAllUser = false;
@@ -739,8 +752,7 @@ VMSAv8TLBBatch::_FlushPages()
 				:: "r"(page | (uint64_t(asid) << 48)) : "memory");
 		}
 	}
-	arm64_dsb(ish); // done by all CPUs
-	arm64_isb();
+	complete_broadcast_tlbi();
 
 	restore_interrupts(state);
 	fCount = 0;

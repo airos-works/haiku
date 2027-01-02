@@ -124,6 +124,9 @@ arm64_have_lse_atomics()
 }
 
 
+bool gArm64Erratum2441007 = false;
+
+
 status_t
 arch_cpu_preboot_init_percpu(kernel_args *args, int curr_cpu)
 {
@@ -133,6 +136,19 @@ arch_cpu_preboot_init_percpu(kernel_args *args, int curr_cpu)
 	// support the same instruction set.
 	if (curr_cpu == 0)
 		arm64_enable_lse_atomics();
+
+	// An affected core can be the target of a TLBI from any other core.
+	// Check every MIDR before the preboot rendezvous, including on mixed
+	// systems where the boot CPU need not be an A55.
+	const uint64 midr = READ_SPECIALREG(MIDR_EL1);
+	if (CPU_IMPL(midr) == CPU_IMPL_ARM && CPU_PART(midr) == CPU_PART_CORTEX_A55) {
+		const uint32 variant = (midr >> 20) & 0xf;
+		const uint32 revision = midr & 0xf;
+		if ((variant == 0 && revision <= 1)
+			|| ((variant == 1 || variant == 2) && revision == 0)) {
+			__atomic_store_n(&gArm64Erratum2441007, true, __ATOMIC_RELAXED);
+		}
+	}
 	return B_OK;
 }
 
@@ -459,6 +475,9 @@ arch_cpu_init_percpu(kernel_args *args, int curr_cpu)
 status_t
 arch_cpu_init(kernel_args *args)
 {
+	if (gArm64Erratum2441007)
+		dprintf("arm64: enabled Cortex-A55 erratum 2441007 workaround\n");
+
 	sPsciConduit = args->arch_args.psci_conduit;
 	if (sPsciConduit == ARM64_PSCI_SMC || sPsciConduit == ARM64_PSCI_HVC) {
 		int32 version = psci_call(kPsciVersion);
