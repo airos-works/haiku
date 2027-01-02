@@ -151,6 +151,7 @@ public:
 		int32							IndexOfBusManager(BusManager *bus) const;
 		BusManager *					BusManagerAt(int32 index) const;
 
+		void							ReserveDiskBuffers();
 		status_t						AllocateChunk(void **logicalAddress,
 											phys_addr_t *physicalAddress,
 											size_t size);

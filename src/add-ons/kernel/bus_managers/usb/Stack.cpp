@@ -305,6 +305,16 @@ Stack::BusManagerAt(int32 index) const
 }
 
 
+void
+Stack::ReserveDiskBuffers()
+{
+	// A disk may need the whole fragment in bounce buffers in addition
+	// to its transfer descriptors. Once memory below 4 GiB is exhausted,
+	// the pool cannot grow even when several GiB are still free.
+	fAllocator->ReserveTransfer(USB_MAX_FRAGMENT_SIZE);
+}
+
+
 status_t
 Stack::AllocateChunk(void **logicalAddress, phys_addr_t *physicalAddress,
 	size_t size)

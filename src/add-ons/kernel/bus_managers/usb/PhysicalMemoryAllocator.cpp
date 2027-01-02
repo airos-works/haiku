@@ -221,6 +221,49 @@ PhysicalMemoryAllocator::_CreateChunk(bool debugReserve)
 }
 
 
+// Caller holds fLock. Allow frees while the new area is being created.
+bool
+PhysicalMemoryAllocator::_Grow(MutexLocker& locker)
+{
+	const bool first = fChunks == NULL;
+	fGrowing = true;
+	locker.Unlock();
+	Chunk* chunk = _CreateChunk(first);
+	locker.Lock();
+	fGrowing = false;
+	if (chunk == NULL)
+		return false;
+
+	Chunk** last = &fChunks;
+	while (*last != NULL)
+		last = &(*last)->next;
+	*last = chunk;
+	fChunkCount++;
+	if (first) {
+		fDebugLogicalBase = chunk->logicalBase + fChunkSize;
+		fDebugPhysicalBase = chunk->physicalBase + fChunkSize;
+	}
+
+	fNoMemoryCondition.NotifyAll();
+	return true;
+}
+
+
+// Best effort at configuration time. Leave one chunk for small allocations
+// already in use and one for descriptors, in addition to the data. This
+// capacity is shared even when several disks are attached.
+void
+PhysicalMemoryAllocator::ReserveTransfer(size_t size)
+{
+	MutexLocker locker(&fLock);
+	const size_t chunks = (size + fChunkSize - 1) / fChunkSize + 2;
+	while (!fGrowing && fChunkCount < fMaxChunkCount && fChunkCount < chunks) {
+		if (!_Grow(locker))
+			break;
+	}
+}
+
+
 /*!	Takes a free block of fBlockSize[arrayToUse] bytes from \a chunk, if it
 	has one. Called with the lock held.
 */
@@ -312,6 +355,7 @@ PhysicalMemoryAllocator::Allocate(size_t size, void **logicalAddress,
 		return B_ERROR;
 
 	const bigtime_t limit = system_time() + 2 * 1000 * 1000;
+	bool tryGrowing = true;
 	while (true) {
 		TRACE(("PMA: will use array %ld (blocksize: %ld) to allocate %ld bytes\n", arrayToUse, fBlockSize[arrayToUse], size));
 		for (Chunk* chunk = fChunks; chunk != NULL; chunk = chunk->next) {
@@ -323,36 +367,13 @@ PhysicalMemoryAllocator::Allocate(size_t size, void **logicalAddress,
 			}
 		}
 
-		if (!fGrowing && fChunkCount < fMaxChunkCount) {
-			// Add a chunk. Frees go on meanwhile; other allocations wait
-			// for it or for a free block.
-			const bool first = fChunks == NULL;
-			fGrowing = true;
-			locker.Unlock();
-
-			Chunk* chunk = _CreateChunk(first);
-
-			if (!locker.Lock())
-				return B_ERROR;
-			fGrowing = false;
-
-			if (chunk != NULL) {
-				// The earlier chunks are searched first: append it.
-				Chunk** last = &fChunks;
-				while (*last != NULL)
-					last = &(*last)->next;
-				*last = chunk;
-				fChunkCount++;
-
-				if (first) {
-					fDebugLogicalBase = chunk->logicalBase + fChunkSize;
-					fDebugPhysicalBase = chunk->physicalBase + fChunkSize;
-				}
-
-				fNoMemoryCondition.NotifyAll();
-				continue;
-			}
+		if (tryGrowing && !fGrowing && fChunkCount < fMaxChunkCount) {
+			// Even on failure, look again before going to sleep. A block
+			// may have been freed while we dropped the lock to grow.
+			tryGrowing = _Grow(locker);
+			continue;
 		}
+		tryGrowing = true;
 
 		// no slot found, we need to wait some being Deallocate()'d
 

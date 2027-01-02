@@ -11,6 +11,7 @@
 #include "usb_private.h"
 
 #include <StackOrHeapArray.h>
+#include <usb/USB_massbulk.h>
 
 
 Device::Device(Object* parent, int8 hubAddress, uint8 hubPort,
@@ -619,6 +620,9 @@ Device::InitEndpoints(int32 interfaceIndex)
 			= fCurrentConfiguration->interface[j].active;
 		if (interfaceInfo == NULL)
 			continue;
+
+		if (interfaceInfo->descr->interface_class == USB_MASS_STORAGE_DEVICE_CLASS)
+			GetStack()->ReserveDiskBuffers();
 
 		for (size_t i = 0; i < interfaceInfo->endpoint_count; i++) {
 			usb_endpoint_info* endpoint = &interfaceInfo->endpoint[i];

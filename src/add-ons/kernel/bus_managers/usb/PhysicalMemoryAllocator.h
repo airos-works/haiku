@@ -12,6 +12,7 @@
 #include <condition_variable.h>
 #include <SupportDefs.h>
 #include <lock.h>
+#include <util/AutoLock.h>
 
 
 class PhysicalMemoryAllocator {
@@ -32,6 +33,7 @@ static	area_id					AllocateArea(const char* name, size_t size,
 										bool uncached, uint32 flags = 0,
 										bool anyAddress = false);
 
+		void						ReserveTransfer(size_t size);
 		status_t					Allocate(size_t size,
 										void **logicalAddress,
 										phys_addr_t *physicalAddress);
@@ -44,6 +46,7 @@ static	area_id					AllocateArea(const char* name, size_t size,
 private:
 		struct Chunk;
 
+		bool						_Grow(MutexLocker& locker);
 		Chunk*						_CreateChunk(bool debugReserve);
 		bool						_AllocateFromChunk(Chunk* chunk,
 										int32 arrayToUse, size_t& offset);
