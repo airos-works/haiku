@@ -15,22 +15,21 @@ struct JournalRevokeHeader;
 
 class RevokeManager {
 public:
-						RevokeManager(bool has64bits);
+						RevokeManager();
 	virtual				~RevokeManager() = 0;
 
-	virtual	status_t	Insert(uint32 block, uint32 commitID) = 0;
-	virtual	status_t	Remove(uint32 block) = 0;
-	virtual	bool		Lookup(uint32 block, uint32 commitID) = 0;
+	virtual	status_t	Insert(fsblock_t block, uint32 commitID) = 0;
+	virtual	status_t	Remove(fsblock_t block) = 0;
+	virtual	bool		Lookup(fsblock_t block, uint32 commitID) = 0;
 			
 			uint32		NumRevokes() { return fRevokeCount; }
 
 			status_t	ScanRevokeBlock(JournalRevokeHeader* revokeBlock,
-							uint32 commitID);
+							uint32 commitID, size_t limit, bool has64bits);
 
 protected:
 			uint32		fRevokeCount;
-			bool		fHas64bits;
-};
+		};
 
 #endif	// REVOKEMANAGER_H
 

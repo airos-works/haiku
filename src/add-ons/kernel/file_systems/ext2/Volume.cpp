@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <Drivers.h>
 #include <fs_cache.h>
 #include <fs_volume.h>
 
@@ -343,6 +344,12 @@ Volume::Mount(const char* deviceName, uint32 flags)
 		}
 	}
 
+	if (!IsReadOnly() && HasJournalFeature()) {
+		status = _SetRecoveryFlag(true);
+		if (status != B_OK)
+			return status;
+	}
+
 	// ready
 	status = get_vnode(fFSVolume, EXT2_ROOT_NODE, (void**)&fRootNode);
 	if (status != B_OK) {
@@ -365,7 +372,11 @@ Volume::Unmount()
 	status_t status = fJournal->Uninit();
 
 	// this will wait on the block notifier/writer thread
-	FlushDevice();
+	status_t result = FlushDevice();
+	if (status == B_OK)
+		status = result;
+	if (status == B_OK && !IsReadOnly() && HasJournalFeature())
+		status = _SetRecoveryFlag(false);
 	delete fJournal;
 	delete fJournalInode;
 
@@ -663,7 +674,11 @@ Volume::AllocateBlocks(Transaction& transaction, uint32 minimum, uint32 maximum,
 
 	TRACE("Volume::AllocateBlocks(): Calling the block allocator\n");
 
-	status_t status = fBlockAllocator->AllocateBlocks(transaction, minimum,
+	status_t status = fJournal->CheckpointBeforeReuse();
+	if (status != B_OK)
+		return status;
+
+	status = fBlockAllocator->AllocateBlocks(transaction, minimum,
 		maximum, blockGroup, start, length);
 	if (status != B_OK)
 		return status;
@@ -696,6 +711,7 @@ Volume::FreeBlocks(Transaction& transaction, fsblock_t start, uint32 length)
 	TRACE("Volume::FreeBlocks(): number of free blocks (before): %" B_PRIdOFF
 		"\n", fFreeBlocks);
 	fFreeBlocks += length;
+	fJournal->BlocksFreed();
 	TRACE("Volume::FreeBlocks(): number of free blocks (after): %" B_PRIdOFF
 		"\n", fFreeBlocks);
 
@@ -721,6 +737,87 @@ Volume::LoadSuperBlock()
 	fFreeInodes = fSuperBlock.FreeInodes();
 
 	return B_OK;
+}
+
+
+status_t
+Volume::ReloadAfterReplay()
+{
+	// Only counts and mutable filesystem state may change during recovery.
+	const fsblock_t blocks = NumBlocks();
+	const uint32 inodesPerGroup = InodesPerGroup();
+	const uint32 blocksPerGroup = BlocksPerGroup();
+	const uint32 inodeSize = InodeSize();
+	const uint32 journal = fSuperBlock.JournalInode();
+	status_t status = LoadSuperBlock();
+	if (status != B_OK)
+		return status;
+	if (!fSuperBlock.IsValid() || !_VerifySuperBlock()
+		|| NumBlocks() != blocks || fSuperBlock.NumInodes() != fNumInodes
+		|| fSuperBlock.BlockShift() != fBlockShift
+		|| fSuperBlock.FirstDataBlock() != fFirstDataBlock
+		|| InodesPerGroup() != inodesPerGroup || BlocksPerGroup() != blocksPerGroup
+		|| InodeSize() != inodeSize || fSuperBlock.JournalInode() != journal
+		|| _UnsupportedIncompatibleFeatures(fSuperBlock) != 0
+		|| _UnsupportedReadOnlyFeatures(fSuperBlock) != 0) {
+		return B_BAD_DATA;
+	}
+
+	for (uint32 i = 0; i < NumGroupDescriptorBlocks(); i++) {
+		free(fGroupBlocks[i]);
+		fGroupBlocks[i] = NULL;
+	}
+
+	// Linux need not journal the aggregate counts on every allocation.
+	// Rebuild them from the replayed descriptors before starting the allocator.
+	uint64 blocksFree = 0;
+	uint64 inodesFree = 0;
+	for (uint32 i = 0; i < NumGroups(); i++) {
+		ext2_block_group* group;
+		status = GetBlockGroup(i, &group);
+		if (status != B_OK)
+			return status;
+		blocksFree += group->FreeBlocks(Has64bitFeature());
+		inodesFree += group->FreeInodes(Has64bitFeature());
+	}
+	if (blocksFree > blocks || inodesFree > fNumInodes)
+		return B_BAD_DATA;
+	fFreeBlocks = blocksFree;
+	fFreeInodes = inodesFree;
+	fSuperBlock.SetFreeBlocks(fFreeBlocks, Has64bitFeature());
+	fSuperBlock.SetFreeInodes(fFreeInodes);
+	return B_OK;
+}
+
+
+/*!	Linux consults the filesystem superblock before looking for a journal.
+	Change the flag only with an empty, durable journal, outside transactions.
+*/
+status_t
+Volume::_SetRecoveryFlag(bool required)
+{
+	const uint32 flag = B_HOST_TO_LENDIAN_INT32(EXT2_INCOMPATIBLE_FEATURE_RECOVER);
+	if (required)
+		fSuperBlock.incompatible_features |= flag;
+	else
+		fSuperBlock.incompatible_features &= ~flag;
+
+	if (HasMetaGroupChecksumFeature()) {
+		fSuperBlock.checksum = calculate_crc32c(0xffffffff, (uint8*)&fSuperBlock,
+			offsetof(struct ext2_super_block, checksum));
+	}
+
+	CachedBlock cached(this);
+	uint8* block = cached.SetToWritableWithoutTransaction(fFirstDataBlock);
+	if (block == NULL)
+		return B_IO_ERROR;
+	memcpy(block + (fFirstDataBlock == 0 ? 1024 : 0), &fSuperBlock, sizeof(fSuperBlock));
+	cached.Unset();
+
+	status_t status = block_cache_sync_etc(fBlockCache, fFirstDataBlock, 1);
+	if (status == B_OK)
+		ioctl(fDevice, B_FLUSH_DRIVE_CACHE);
+	return status;
 }
 
 

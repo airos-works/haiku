@@ -20,8 +20,8 @@
 #endif
 
 
-HashRevokeManager::HashRevokeManager(bool has64bits)
-	: RevokeManager(has64bits),
+HashRevokeManager::HashRevokeManager()
+	: RevokeManager(),
 	fHash(NULL),
 	kInitialHashSize(128)
 		// TODO: Benchmark and find an optimal value
@@ -60,24 +60,14 @@ HashRevokeManager::Init()
 
 
 status_t
-HashRevokeManager::Insert(uint32 block, uint32 commitID)
+HashRevokeManager::Insert(fsblock_t block, uint32 commitID)
 {
 	RevokeElement* element = fHash->Lookup(block);
 
 	if (element != NULL) {
-		TRACE("HashRevokeManager::Insert(): Already has an element\n");
-		if (element->commitID < commitID) {
-			TRACE("HashRevokeManager::Insert(): Deleting previous element\n");
-			bool retValue = fHash->Remove(element);
-
-			if (!retValue)
-				return B_ERROR;
-
-			delete element;
-		} else {
-			return B_OK;
-				// We already have a newer version of the block
-		}
+		// The scan visits committed transactions in log order.
+		element->commitID = commitID;
+		return B_OK;
 	}
 
 	return _ForceInsert(block, commitID);
@@ -85,7 +75,7 @@ HashRevokeManager::Insert(uint32 block, uint32 commitID)
 
 
 status_t
-HashRevokeManager::Remove(uint32 block)
+HashRevokeManager::Remove(fsblock_t block)
 {
 	RevokeElement* element = fHash->Lookup(block);
 
@@ -101,14 +91,14 @@ HashRevokeManager::Remove(uint32 block)
 
 
 bool
-HashRevokeManager::Lookup(uint32 block, uint32 commitID)
+HashRevokeManager::Lookup(fsblock_t block, uint32 commitID)
 {
 	RevokeElement* element = fHash->Lookup(block);
 
 	if (element == NULL)
 		return false;
 
-	return element->commitID >= commitID;
+	return (int32)(element->commitID - commitID) >= 0;
 }
 
 
@@ -116,7 +106,7 @@ HashRevokeManager::Lookup(uint32 block, uint32 commitID)
 HashRevokeManager::Compare(void* _revoked, const void *_block)
 {
 	RevokeElement* revoked = (RevokeElement*)_revoked;
-	uint32 block = *(uint32*)_block;
+	fsblock_t block = *(const fsblock_t*)_block;
 
 	if (revoked->block == block)
 		return 0;
@@ -135,13 +125,13 @@ HashRevokeManager::Hash(void* _revoked, const void* _block, uint32 range)
 	if (revoked != NULL)
 		return revoked->block % range;
 
-	uint32 block = *(uint32*)_block;
+	fsblock_t block = *(const fsblock_t*)_block;
 	return block % range;
 }
 
 
 status_t
-HashRevokeManager::_ForceInsert(uint32 block, uint32 commitID)
+HashRevokeManager::_ForceInsert(fsblock_t block, uint32 commitID)
 {
 	RevokeElement* element = new(std::nothrow) RevokeElement;
 
@@ -159,6 +149,8 @@ HashRevokeManager::_ForceInsert(uint32 block, uint32 commitID)
 			"\n", fRevokeCount);
 	}
 
+	if (retValue != B_OK)
+		delete element;
 	return retValue;
 }
 

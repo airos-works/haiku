@@ -212,7 +212,7 @@ struct JournalSuperBlock {
 	void			SetFirstCommitID(uint32 firstCommitID)
 		{ first_commit_id = B_HOST_TO_BENDIAN_INT32(firstCommitID); }
 	void			SetChecksum(uint32 checksum)
-		{ log_start = B_HOST_TO_BENDIAN_INT32(checksum); }
+		{ this->checksum = B_HOST_TO_BENDIAN_INT32(checksum); }
 
 
 } _PACKED;
@@ -239,9 +239,11 @@ public:
 	virtual	status_t			Unlock(Transaction* owner, bool success);
 
 	virtual	status_t			MapBlock(off_t logical, fsblock_t& physical);
-	inline	uint32				FreeLogBlocks() const;
+	inline	uint32				FreeLogBlocks();
 			
 			status_t			FlushLogAndBlocks();
+			status_t			CheckpointBeforeReuse();
+			void				BlocksFreed() { fBlocksFreed = true; }
 
 			int32				TransactionID() const;
 
@@ -250,13 +252,6 @@ public:
 protected:
 								Journal();
 	
-			status_t			_WritePartialTransactionToLog(
-									JournalHeader* descriptorBlock,
-									bool detached, uint8** escapedBlock,
-									uint32& logBlock, off_t& blockNumber,
-									long& cookie,
-									ArrayDeleter<uint8>& escapedDataDeleter,
-									uint32& blockCount, bool& finished);
 	virtual status_t			_WriteTransactionToLog();
 
 			status_t			_SaveSuperBlock();
@@ -292,6 +287,7 @@ protected:
 
 			LogEntryList		fLogEntries;
 			mutex				fLogEntriesLock;
+			bool				fBlocksFreed = false;
 			bool				fHasSubTransaction;
 			bool				fSeparateSubTransactions;
 			int32				fUnwrittenTransactions;
@@ -301,6 +297,7 @@ protected:
 			bool				fChecksumV3Enabled;
 			bool				fFeature64bits;
 			uint32				fChecksumSeed;
+			uint8				fUUID[16];
 
 private:
 			status_t			_CheckFeatures(JournalSuperBlock* superblock);
@@ -308,11 +305,11 @@ private:
 			uint32				_Checksum(JournalSuperBlock* superblock);
 			bool				_Checksum(uint8 *block, bool set = false);
 
-			uint32				_CountTags(JournalHeader *descriptorBlock);
-			size_t				_TagSize();
-			status_t			_RecoverPassScan(uint32& lastCommitID);
-			status_t			_RecoverPassRevoke(uint32 lastCommitID);
-			status_t			_RecoverPassReplay(uint32 lastCommitID);
+			enum RecoveryPass { kScan, kRevoke, kReplay };
+			size_t				_TagSize() const;
+			uint32				_DataChecksum(uint32 sequence, const uint8* data) const;
+			status_t			_TransferBlock(uint32 logical, void* buffer, bool write);
+			status_t			_WalkLog(RecoveryPass pass, uint32& end);
 
 			status_t			_FlushLog(bool canWait, bool flushBlocks);
 

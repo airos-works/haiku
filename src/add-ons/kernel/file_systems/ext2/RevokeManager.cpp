@@ -18,10 +18,9 @@
 #endif
 
 
-RevokeManager::RevokeManager(bool has64bits)
+RevokeManager::RevokeManager()
 	:
-	fRevokeCount(0),
-	fHas64bits(has64bits)
+	fRevokeCount(0)
 {
 }
 
@@ -33,23 +32,23 @@ RevokeManager::~RevokeManager()
 
 status_t
 RevokeManager::ScanRevokeBlock(JournalRevokeHeader* revokeBlock,
-	uint32 commitID)
+	uint32 commitID, size_t limit, bool has64bits)
 {
-	TRACE("RevokeManager::ScanRevokeBlock(): Commit ID: %" B_PRIu32 "\n",
-		commitID);
-	int count = revokeBlock->NumBytes() / 4;
-	
-	for (int i = 0; i < count; ++i) {
-		TRACE("RevokeManager::ScanRevokeBlock(): Found a revoked block: %"
-			B_PRIu32 "\n", revokeBlock->RevokeBlock(i));
-		status_t status = Insert(revokeBlock->RevokeBlock(i), commitID);
-		
-		if (status != B_OK) {
-			TRACE("RevokeManager::ScanRevokeBlock(): Error inserting\n");
-			return status;
-		}
+	const size_t width = has64bits ? sizeof(uint64) : sizeof(uint32);
+	size_t bytes = revokeBlock->NumBytes();
+	if (bytes < sizeof(JournalRevokeHeader) || bytes > limit
+		|| (bytes - sizeof(JournalRevokeHeader)) % width != 0) {
+		return B_BAD_DATA;
 	}
 
+	for (size_t i = sizeof(JournalRevokeHeader); i < bytes; i += width) {
+		fsblock_t block = 0;
+		const uint8* data = (const uint8*)revokeBlock + i;
+		for (size_t j = 0; j < width; j++)
+			block = (block << 8) | data[j];
+		status_t status = Insert(block, commitID);
+		if (status != B_OK)
+			return status;
+	}
 	return B_OK;
 }
-

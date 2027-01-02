@@ -91,6 +91,7 @@ Journal::Journal(Volume* fsVolume, Volume* jVolume)
 	fJournalBlockCache(jVolume->BlockCache()),
 	fFilesystemVolume(fsVolume),
 	fFilesystemBlockCache(fsVolume->BlockCache()),
+	fOwner(NULL),
 	fRevokeManager(NULL),
 	fInitStatus(B_OK),
 	fBlockSize(sizeof(JournalSuperBlock)),
@@ -99,6 +100,7 @@ Journal::Journal(Volume* fsVolume, Volume* jVolume)
 	fFirstLogBlock(1),
 	fLogSize(0),
 	fVersion(0),
+	fIsStarted(false),
 	fLogStart(0),
 	fLogEnd(0),
 	fFreeBlocks(0),
@@ -108,13 +110,15 @@ Journal::Journal(Volume* fsVolume, Volume* jVolume)
 	fHasSubTransaction(false),
 	fSeparateSubTransactions(false),
 	fUnwrittenTransactions(0),
-	fTransactionID(0)
+	fTransactionID(0),
+	fChecksumEnabled(false),
+	fChecksumV3Enabled(false),
+	fFeature64bits(false)
 {
 	recursive_lock_init(&fLock, "ext2 journal");
 	mutex_init(&fLogEntriesLock, "ext2 journal log entries");
 
-	HashRevokeManager* revokeManager = new(std::nothrow) HashRevokeManager(
-		fsVolume->Has64bitFeature());
+	HashRevokeManager* revokeManager = new(std::nothrow) HashRevokeManager();
 	TRACE("Journal::Journal(): Allocated a hash revoke manager at %p\n",
 		revokeManager);
 
@@ -213,6 +217,7 @@ Journal::Uninit()
 	// Mark journal as clean
 	fLogStart = 0;
 	status = _SaveSuperBlock();
+	ioctl(fJournalVolume->Device(), B_FLUSH_DRIVE_CACHE);
 	fIsStarted = false;
 
 	return status;
@@ -225,11 +230,14 @@ Journal::StartLog()
 	fLogStart = fFirstLogBlock;
 	fLogEnd = fFirstLogBlock;
 	fFreeBlocks = 0;
-	fIsStarted = true;
-
 	fCurrentCommitID = fFirstCommitID;
 
-	return _SaveSuperBlock();
+	status_t status = _SaveSuperBlock();
+	if (status != B_OK)
+		return status;
+	ioctl(fJournalVolume->Device(), B_FLUSH_DRIVE_CACHE);
+	fIsStarted = true;
+	return B_OK;
 }
 
 
@@ -340,12 +348,13 @@ Journal::MapBlock(off_t logical, fsblock_t& physical)
 
 
 inline uint32
-Journal::FreeLogBlocks() const
+Journal::FreeLogBlocks()
 {
+	MutexLocker locker(fLogEntriesLock);
 	TRACE("Journal::FreeLogBlocks(): start: %" B_PRIu32 ", end: %" B_PRIu32
 		", size: %" B_PRIu32 "\n", fLogStart, fLogEnd, fLogSize);
 	return fLogStart <= fLogEnd
-		? fLogSize - fLogEnd + fLogStart - 1
+		? fLogSize - fLogEnd + fLogStart - fFirstLogBlock
 		: fLogStart - fLogEnd;
 }
 
@@ -364,328 +373,192 @@ Journal::TransactionID() const
 }
 
 
+/*!	A block moving from the block cache to file data must no longer be
+	reachable through an older journal transaction. Checkpoint any outstanding
+	transactions before reuse. This gives the same guarantee as writing revoke
+	records, without a revoke list for each subtransaction. The caller holds
+	fLock, so no new transaction can commit before block_cache_discard().
+*/
 status_t
-Journal::_WritePartialTransactionToLog(JournalHeader* descriptorBlock,
-	bool detached, uint8** _escapedData, uint32 &logBlock, off_t& blockNumber,
-	long& cookie, ArrayDeleter<uint8>& escapedDataDeleter, uint32& blockCount,
-	bool& finished)
+Journal::CheckpointBeforeReuse()
 {
-	TRACE("Journal::_WritePartialTransactionToLog()\n");
-
-	uint32 descriptorBlockPos = logBlock;
-	uint8* escapedData = *_escapedData;
-
-	JournalBlockTag* tag = (JournalBlockTag*)descriptorBlock->data;
-	JournalBlockTag* lastTag = (JournalBlockTag*)((uint8*)descriptorBlock
-		+ fBlockSize - sizeof(JournalHeader));
-
-	finished = false;
-	status_t status = B_OK;
-
-	while (tag < lastTag && status == B_OK) {
-		tag->SetBlockNumber(blockNumber);
-		tag->SetFlags(0);
-
-		CachedBlock data(fFilesystemVolume);
-		const JournalHeader* blockData = (JournalHeader*)data.SetTo(
-			blockNumber);
-		if (blockData == NULL) {
-			panic("Got a NULL pointer while iterating through transaction "
-				"blocks.\n");
-			return B_ERROR;
-		}
-
-		void* finalData;
-
-		if (blockData->CheckMagic()) {
-			// The journaled block starts with the magic value
-			// We must remove it to prevent confusion
-			TRACE("Journal::_WritePartialTransactionToLog(): Block starts with "
-				"magic number. Escaping it\n");
-			tag->SetEscapedFlag();
-
-			if (escapedData == NULL) {
-				TRACE("Journal::_WritePartialTransactionToLog(): Allocating "
-					"space for escaped block (%" B_PRIu32 ")\n", fBlockSize);
-				escapedData = new(std::nothrow) uint8[fBlockSize];
-				if (escapedData == NULL) {
-					TRACE("Journal::_WritePartialTransactionToLof(): Failed to "
-						"allocate buffer for escaped data block\n");
-					return B_NO_MEMORY;
-				}
-				escapedDataDeleter.SetTo(escapedData);
-				*_escapedData = escapedData;
-
-				((int32*)escapedData)[0] = 0; // Remove magic
-			}
-
-			memcpy(escapedData + 4, blockData->data, fBlockSize - 4);
-			finalData = escapedData;
-		} else
-			finalData = (void*)blockData;
-
-		// TODO: use iovecs?
-
-		logBlock = _WrapAroundLog(logBlock + 1);
-
-		fsblock_t physicalBlock;
-		status = MapBlock(logBlock, physicalBlock);
-		if (status != B_OK)
-			return status;
-
-		off_t logOffset = physicalBlock * fBlockSize;
-
-		TRACE("Journal::_WritePartialTransactionToLog(): Writing from memory: "
-			"%p, to disk: %" B_PRIdOFF "\n", finalData, logOffset);
-		size_t written = write_pos(fJournalVolume->Device(), logOffset,
-			finalData, fBlockSize);
-		if (written != fBlockSize) {
-			TRACE("Failed to write journal block.\n");
-			return B_IO_ERROR;
-		}
-
-		TRACE("Journal::_WritePartialTransactionToLog(): Wrote a journal block "
-			"at: %" B_PRIu32 "\n", logBlock);
-
-		blockCount++;
-		tag++;
-
-		status = cache_next_block_in_transaction(fFilesystemBlockCache,
-			fTransactionID, detached, &cookie, &blockNumber, NULL, NULL);
+	{
+		MutexLocker locker(fLogEntriesLock);
+		if (fLogEntries.IsEmpty())
+			return B_OK;
 	}
 
-	finished = status != B_OK;
-
-	// Write descriptor block
-	--tag;
-	tag->SetLastTagFlag();
-
-	fsblock_t physicalBlock;
-	status = MapBlock(descriptorBlockPos, physicalBlock);
+	status_t status = cache_sync_transaction(fFilesystemBlockCache, fTransactionID);
 	if (status != B_OK)
 		return status;
 
-	off_t descriptorBlockOffset = physicalBlock * fBlockSize;
-
-	TRACE("Journal::_WritePartialTransactionToLog(): Writing to: %" B_PRIdOFF
-		"\n", descriptorBlockOffset);
-	size_t written = write_pos(fJournalVolume->Device(),
-		descriptorBlockOffset, descriptorBlock, fBlockSize);
-	if (written != fBlockSize) {
-		TRACE("Failed to write journal descriptor block.\n");
-		return B_IO_ERROR;
-	}
-
-	blockCount++;
-	logBlock = _WrapAroundLog(logBlock + 1);
-
-	return B_OK;
+	MutexLocker locker(fLogEntriesLock);
+	return fLogEntries.IsEmpty() ? B_OK : B_IO_ERROR;
 }
 
 
 status_t
+Journal::_TransferBlock(uint32 logical, void* buffer, bool write)
+{
+	fsblock_t physical;
+	status_t status = MapBlock(logical, physical);
+	if (status != B_OK)
+		return status;
+	if (physical == 0 || physical >= fJournalVolume->NumBlocks())
+		return B_BAD_DATA;
+
+	off_t offset = physical * fBlockSize;
+	ssize_t bytes = write
+		? write_pos(fJournalVolume->Device(), offset, buffer, fBlockSize)
+		: read_pos(fJournalVolume->Device(), offset, buffer, fBlockSize);
+	return bytes == fBlockSize ? B_OK : B_IO_ERROR;
+}
+
+
+uint32
+Journal::_DataChecksum(uint32 sequence, const uint8* data) const
+{
+	uint32 id = B_HOST_TO_BENDIAN_INT32(sequence);
+	uint32 crc = calculate_crc32c(fChecksumSeed, (uint8*)&id, sizeof(id));
+	return calculate_crc32c(crc, data, fBlockSize);
+}
+
+
+/*!	All descriptors, however many, belong to the same transaction. Only
+	its final commit block makes any of them eligible for replay.
+*/
+status_t
 Journal::_WriteTransactionToLog()
 {
-	TRACE("Journal::_WriteTransactionToLog()\n");
-	// Transaction enters the Flush state
-	bool detached = false;
-	TRACE("Journal::_WriteTransactionToLog(): Attempting to get transaction "
-		"size\n");
 	size_t size = _FullTransactionSize();
-	TRACE("Journal::_WriteTransactionToLog(): transaction size: %" B_PRIuSIZE
-		"\n", size);
-
-	if (size > fMaxTransactionSize) {
-		TRACE("Journal::_WriteTransactionToLog(): not enough free space "
-			"for the transaction. Attempting to free some space.\n");
+	bool detached = size > fMaxTransactionSize;
+	if (detached) {
 		size = _MainTransactionSize();
-		TRACE("Journal::_WriteTransactionToLog(): main transaction size: %"
-			B_PRIuSIZE "\n", size);
-
-		if (fHasSubTransaction && size < fMaxTransactionSize) {
-			TRACE("Journal::_WriteTransactionToLog(): transaction doesn't fit, "
-				"but it can be separated\n");
-			detached = true;
-		} else {
-			// Error: transaction can't fit in log
-			panic("transaction too large (size: %" B_PRIuSIZE ", max size: %"
-				B_PRIu32 ", log size: %" B_PRIu32 ")\n", size,
-				fMaxTransactionSize, fLogSize);
+		if (!fHasSubTransaction || size == 0 || size > fMaxTransactionSize
+			|| _CurrentTransactionSize() > fMaxTransactionSize) {
 			return B_BUFFER_OVERFLOW;
 		}
 	}
 
-	// The free blocks can only be counted in a log that is started: after it was
-	// ended, its end is still where it was.
 	if (!fIsStarted) {
 		status_t status = StartLog();
 		if (status != B_OK)
 			return status;
 	}
 
-	TRACE("Journal::_WriteTransactionToLog(): free log blocks: %" B_PRIu32
-		"\n", FreeLogBlocks());
-	const size_t logBlocks = _LogBlocks(size);
-	if (logBlocks >= FreeLogBlocks()) {
-		TRACE("Journal::_WriteTransactionToLog(): Syncing block cache\n");
-		cache_sync_transaction(fFilesystemBlockCache, fTransactionID);
-
-		if (logBlocks >= FreeLogBlocks()) {
-			panic("Transaction fits, but sync didn't result in enough "
-				"free space.\n\tGot %" B_PRIu32 " when more than %" B_PRIuSIZE
-				" was expected.", FreeLogBlocks(), logBlocks);
-		}
-	}
-
-	TRACE("Journal::_WriteTransactionToLog(): finished managing space for "
-		"the transaction\n");
-
-	fHasSubTransaction = false;
-
-	// Prepare Descriptor block
-	TRACE("Journal::_WriteTransactionToLog(): attempting to allocate space for "
-		"the descriptor block, block size %" B_PRIu32 "\n", fBlockSize);
-	JournalHeader* descriptorBlock =
-		(JournalHeader*)new(std::nothrow) uint8[fBlockSize];
-	if (descriptorBlock == NULL) {
-		TRACE("Journal::_WriteTransactionToLog(): Failed to allocate a buffer "
-			"for the descriptor block\n");
-		return B_NO_MEMORY;
-	}
-	ArrayDeleter<uint8> descriptorBlockDeleter((uint8*)descriptorBlock);
-
-	descriptorBlock->MakeDescriptor(fCurrentCommitID);
-
-	// Prepare Commit block
-	TRACE("Journal::_WriteTransactionToLog(): attempting to allocate space for "
-		"the commit block, block size %" B_PRIu32 "\n", fBlockSize);
-	JournalHeader* commitBlock =
-		(JournalHeader*)new(std::nothrow) uint8[fBlockSize];
-	if (commitBlock == NULL) {
-		TRACE("Journal::_WriteTransactionToLog(): Failed to allocate a buffer "
-			"for the commit block\n");
-		return B_NO_MEMORY;
-	}
-	ArrayDeleter<uint8> commitBlockDeleter((uint8*)commitBlock);
-
-	commitBlock->MakeCommit(fCurrentCommitID + 1);
-	memset(commitBlock->data, 0, fBlockSize - sizeof(JournalHeader));
-		// TODO: This probably isn't necessary
-
-	uint8* escapedData = NULL;
-	ArrayDeleter<uint8> escapedDataDeleter;
-
-	off_t blockNumber;
-	long cookie = 0;
-
-	status_t status = cache_next_block_in_transaction(fFilesystemBlockCache,
-		fTransactionID, detached, &cookie, &blockNumber, NULL, NULL);
-	if (status != B_OK) {
-		TRACE("Journal::_WriteTransactionToLog(): Transaction has no blocks to "
-			"write\n");
-		return B_OK;
-	}
-
-	uint32 blockCount = 0;
-
-	uint32 logBlock = _WrapAroundLog(fLogEnd);
-
-	bool finished = false;
-
-	status = _WritePartialTransactionToLog(descriptorBlock, detached,
-		&escapedData, logBlock, blockNumber, cookie, escapedDataDeleter,
-		blockCount, finished);
-	if (!finished && status != B_OK)
-		return status;
-
-	uint32 commitBlockPos = logBlock;
-
-	while (!finished) {
-		descriptorBlock->IncrementSequence();
-
-		status = _WritePartialTransactionToLog(descriptorBlock, detached,
-			&escapedData, logBlock, blockNumber, cookie, escapedDataDeleter,
-			blockCount, finished);
-		if (!finished && status != B_OK)
-			return status;
-
-		// It is okay to write the commit blocks of the partial transactions
-		// as long as the commit block of the first partial transaction isn't
-		// written. When it recovery reaches where the first commit should be
-		// and doesn't find it, it considers it found the end of the log.
-
-		fsblock_t physicalBlock;
-		status = MapBlock(logBlock, physicalBlock);
+	if (_LogBlocks(size) >= FreeLogBlocks()) {
+		status_t status = CheckpointBeforeReuse();
 		if (status != B_OK)
 			return status;
-
-		off_t logOffset = physicalBlock * fBlockSize;
-
-		TRACE("Journal::_WriteTransactionToLog(): Writting commit block to "
-			"%" B_PRIdOFF "\n", logOffset);
-		off_t written = write_pos(fJournalVolume->Device(), logOffset,
-			commitBlock, fBlockSize);
-		if (written != fBlockSize) {
-			TRACE("Failed to write journal commit block.\n");
-			return B_IO_ERROR;
-		}
-
-		commitBlock->IncrementSequence();
-		blockCount++;
-
-		logBlock = _WrapAroundLog(logBlock + 1);
+		if (_LogBlocks(size) >= FreeLogBlocks())
+			return B_BUFFER_OVERFLOW;
 	}
 
-	// Transaction will enter the Commit state
-	fsblock_t physicalBlock;
-	status = MapBlock(commitBlockPos, physicalBlock);
-	if (status != B_OK)
+	uint8* buffer = new(std::nothrow) uint8[2 * fBlockSize];
+	if (buffer == NULL)
+		return B_NO_MEMORY;
+	ArrayDeleter<uint8> deleter(buffer);
+	JournalHeader* header = (JournalHeader*)buffer;
+	uint8* escaped = buffer + fBlockSize;
+
+	uint32 position = fLogEnd;
+	long cookie = 0;
+	off_t number;
+	void* data;
+	status_t status = cache_next_block_in_transaction(fFilesystemBlockCache,
+		fTransactionID, detached, &cookie, &number, &data, NULL);
+	while (status == B_OK) {
+		uint32 descriptor = position;
+		memset(buffer, 0, fBlockSize);
+		header->MakeDescriptor(fCurrentCommitID);
+		uint8* next = (uint8*)header->data;
+		for (uint32 i = 0; i < fDescriptorTags; i++) {
+			// Use the version returned by the cache. When detaching a
+			// subtransaction this can differ from the current block.
+			if (number < 0 || (uint64)number >= fFilesystemVolume->NumBlocks()
+				|| (!fFeature64bits && number > UINT32_MAX)) {
+				return B_BAD_DATA;
+			}
+
+			uint32 flags = i == 0 ? 0 : JOURNAL_FLAG_SAME_UUID;
+			if (((JournalHeader*)data)->CheckMagic()) {
+				memcpy(escaped, data, fBlockSize);
+				memset(escaped, 0, sizeof(uint32));
+				data = escaped;
+				flags |= JOURNAL_FLAG_ESCAPED;
+			}
+
+			position = _WrapAroundLog(position + 1);
+			status = _TransferBlock(position, data, true);
+			if (status != B_OK)
+				return status;
+
+			JournalBlockTagV3* tag = (JournalBlockTagV3*)next;
+			tag->SetBlockNumber(number, fFeature64bits);
+			if (fChecksumV3Enabled) {
+				tag->checksum = B_HOST_TO_BENDIAN_INT32(
+					_DataChecksum(fCurrentCommitID, (const uint8*)data));
+			}
+			next += _TagSize();
+			if (i == 0) {
+				memcpy(next, fUUID, sizeof(fUUID));
+				next += sizeof(fUUID);
+			}
+
+			status = cache_next_block_in_transaction(fFilesystemBlockCache,
+				fTransactionID, detached, &cookie, &number, &data, NULL);
+			if (status != B_OK || i + 1 == fDescriptorTags)
+				flags |= JOURNAL_FLAG_LAST_TAG;
+			// For legacy tags the high half of this word stays zero.
+			tag->SetFlags(flags);
+			if (status != B_OK)
+				break;
+		}
+
+		if (fChecksumEnabled)
+			_Checksum(buffer, true);
+		status_t result = _TransferBlock(descriptor, buffer, true);
+		if (result != B_OK)
+			return result;
+		position = _WrapAroundLog(position + 1);
+	}
+	if (status != B_ENTRY_NOT_FOUND)
 		return status;
 
-	off_t logOffset = physicalBlock * fBlockSize;
+	memset(buffer, 0, fBlockSize);
+	header->MakeCommit(fCurrentCommitID);
+	if (fChecksumEnabled)
+		_Checksum(buffer, true);
 
-	TRACE("Journal::_WriteTransactionToLog(): Writing to: %" B_PRIdOFF "\n",
-		logOffset);
-	off_t written = write_pos(fJournalVolume->Device(), logOffset, commitBlock,
-		fBlockSize);
-	if (written != fBlockSize) {
-		TRACE("Failed to write journal commit block.\n");
-		return B_IO_ERROR;
-	}
-
-	blockCount++;
-	fLogEnd = _WrapAroundLog(fLogEnd + blockCount);
-
-	status = _SaveSuperBlock();
-
-	// Transaction will enter Finished state
-	LogEntry *logEntry = new LogEntry(this, fLogEnd, fCurrentCommitID++);
-	TRACE("Journal::_WriteTransactionToLog(): Allocating log entry at %p\n",
-		logEntry);
-	if (logEntry == NULL) {
-		panic("no memory to allocate log entries!");
+	LogEntry* entry = new(std::nothrow) LogEntry(this,
+		_WrapAroundLog(position + 1), fCurrentCommitID + 1);
+	if (entry == NULL)
 		return B_NO_MEMORY;
+
+	// The journal must reach the medium before the commit, and the commit
+	// before the cache can write even the first block to its home location.
+	ioctl(fJournalVolume->Device(), B_FLUSH_DRIVE_CACHE);
+	status = _TransferBlock(position, buffer, true);
+	if (status != B_OK) {
+		delete entry;
+		return status;
 	}
+	ioctl(fJournalVolume->Device(), B_FLUSH_DRIVE_CACHE);
 
-	mutex_lock(&fLogEntriesLock);
-	fLogEntries.Add(logEntry);
-	mutex_unlock(&fLogEntriesLock);
-
+	fLogEnd = entry->Start();
+	fCurrentCommitID++;
+	{
+		MutexLocker locker(fLogEntriesLock);
+		fLogEntries.Add(entry);
+	}
+	fHasSubTransaction = false;
 	if (detached) {
 		fTransactionID = cache_detach_sub_transaction(fFilesystemBlockCache,
-			fTransactionID, _TransactionWritten, logEntry);
+			fTransactionID, _TransactionWritten, entry);
 		fUnwrittenTransactions = 1;
-
-		if (status == B_OK && _FullTransactionSize() > fLogSize) {
-			// If the transaction is too large after writing, there is no way to
-			// recover, so let this transaction fail.
-			ERROR("transaction too large (%" B_PRIuSIZE " blocks, log size %"
-				B_PRIu32 ")!\n", _FullTransactionSize(), fLogSize);
-			return B_BUFFER_OVERFLOW;
-		}
 	} else {
 		cache_end_transaction(fFilesystemBlockCache, fTransactionID,
-			_TransactionWritten, logEntry);
+			_TransactionWritten, entry);
 		fUnwrittenTransactions = 0;
 	}
 
@@ -800,20 +673,20 @@ Journal::_LoadSuperBlock()
 	fLogStart = superblock.LogStart();
 	fLogSize = superblock.NumBlocks();
 
-	fDescriptorTags = (fBlockSize - 2 * sizeof(JournalHeader))
-		/ sizeof(JournalBlockTag);
-		// Maximum tags per descriptor block, as written by
-		// _WritePartialTransactionToLog()
-	uint32 usableBlocks = fLogSize > 2 ? fLogSize - 2 : 0;
-		// The first one is the superblock, and one has to stay free: a log
-		// that is full could not be told from an empty one
-	uint32 rest = usableBlocks % (fDescriptorTags + 2);
-	fMaxTransactionSize = usableBlocks / (fDescriptorTags + 2)
-		* fDescriptorTags + (rest > 2 ? rest - 2 : 0);
-		// Maximum size of a "logical" transaction, each descriptor block with
-		// its tags is followed by a commit block
-		// TODO: Why is "superblock.MaxTransactionBlocks();" zero?
-	//fFirstCacheCommitID = fFirstCommitID - fTransactionID /*+ 1*/;
+	if (fBlockSize != fJournalVolume->BlockSize()
+		|| fLogSize > fJournalVolume->NumBlocks() || fFirstLogBlock == 0
+		|| fFirstLogBlock >= fLogSize || fLogSize - fFirstLogBlock < 4
+		|| (fLogStart != 0 && (fLogStart < fFirstLogBlock || fLogStart >= fLogSize))) {
+		return B_BAD_DATA;
+	}
+
+	memcpy(fUUID, superblock.uuid, sizeof(fUUID));
+	fDescriptorTags = (fBlockSize - sizeof(JournalHeader) - sizeof(fUUID)
+		- (fChecksumEnabled ? sizeof(JournalBlockTail) : 0)) / _TagSize();
+	// Reserve one empty block and one commit block. Each descriptor
+	// consumes one more block for every fDescriptorTags data blocks.
+	uint32 usable = fLogSize - fFirstLogBlock - 2;
+	fMaxTransactionSize = usable - (usable + (uint64)fDescriptorTags) / (fDescriptorTags + 1);
 
 	TRACE("Journal::_LoadSuperBlock(): block size: %" B_PRIu32 ", first commit"
 		" id: %" B_PRIu32 ", first log block: %" B_PRIu32 ", log start: %"
@@ -848,7 +721,12 @@ Journal::_CheckFeatures(JournalSuperBlock* superblock)
 		return B_BAD_VALUE;
 	}
 
-	fChecksumEnabled = hasCsumV2 && hasCsumV3;
+	if (hasCsumV2 || superblock->compatible_features != 0)
+		return B_UNSUPPORTED;
+	if (hasCsumV3 && superblock->checksum_type != JOURNAL_CHECKSUM_TYPE_CRC32C)
+		return B_BAD_DATA;
+
+	fChecksumEnabled = hasCsumV3;
 	fChecksumV3Enabled = hasCsumV3;
 	fFeature64bits =
 		(superblock->IncompatibleFeatures() & JOURNAL_FEATURE_INCOMPATIBLE_64BIT) != 0;
@@ -871,324 +749,160 @@ Journal::_Checksum(JournalSuperBlock* superblock)
 bool
 Journal::_Checksum(uint8* block, bool set)
 {
-	JournalBlockTail *tail = (JournalBlockTail*)(block + fBlockSize
-		- sizeof(JournalBlockTail));
-	uint32 oldChecksum = tail->checksum;
-	tail->checksum = 0;
-	uint32 checksum = calculate_crc32c(0xffffffff, block, fBlockSize);
-	if (set) {
-		tail->checksum = checksum;
-	} else {
-		tail->checksum = oldChecksum;
-	}
-	return checksum == oldChecksum;
-}
-
-
-uint32
-Journal::_CountTags(JournalHeader* descriptorBlock)
-{
-	uint32 count = 0;
-	size_t tagSize = _TagSize();
-	size_t size = fBlockSize;
-
-	if (fChecksumEnabled)
-		size -= sizeof(JournalBlockTail);
-
-	JournalBlockTag* tags = (JournalBlockTag*)descriptorBlock->data;
-		// Skip the header
-	JournalBlockTag* lastTag = (JournalBlockTag*)
-		(descriptorBlock + size - tagSize);
-
-	while (tags < lastTag && (tags->Flags() & JOURNAL_FLAG_LAST_TAG) == 0) {
-		if ((tags->Flags() & JOURNAL_FLAG_SAME_UUID) == 0)
-			tags = (JournalBlockTag*)((uint8*)tags + 16); // Skip new UUID
-
-		TRACE("Journal::_CountTags(): Tag block: %" B_PRIu32 "\n",
-			tags->BlockNumber());
-
-		tags = (JournalBlockTag*)((uint8*)tags + tagSize); // Go to next tag
-		count++;
-	}
-
-	if ((tags->Flags() & JOURNAL_FLAG_LAST_TAG) != 0)
-		count++;
-
-	TRACE("Journal::_CountTags(): counted tags: %" B_PRIu32 "\n", count);
-
-	return count;
+	// Commit headers store h_chksum[0] at byte 16. Descriptors and
+	// revoke records have a checksum in the last four bytes instead.
+	size_t offset = ((JournalHeader*)block)->BlockType() == JOURNAL_COMMIT_BLOCK
+		? 16 : fBlockSize - sizeof(JournalBlockTail);
+	JournalBlockTail* field = (JournalBlockTail*)(block + offset);
+	uint32 old = field->Checksum();
+	field->SetChecksum(0);
+	uint32 checksum = calculate_crc32c(fChecksumSeed, block, fBlockSize);
+	field->SetChecksum(set ? checksum : old);
+	return checksum == old;
 }
 
 
 size_t
-Journal::_TagSize()
+Journal::_TagSize() const
 {
 	if (fChecksumV3Enabled)
 		return sizeof(JournalBlockTagV3);
-
-	size_t size = sizeof(JournalBlockTag);
-	if (fChecksumEnabled)
-		size += sizeof(uint16);
-	if (!fFeature64bits)
-		size -= sizeof(uint32);
-	return size;
+	return sizeof(JournalBlockTag) + (fFeature64bits ? sizeof(uint32) : 0);
 }
 
 
-/*virtual*/ status_t
+status_t
 Journal::Recover()
 {
-	TRACE("Journal::Recover()\n");
-	if (fLogStart == 0) // Journal was cleanly unmounted
+	if ((fFilesystemVolume->SuperBlock().IncompatibleFeatures()
+			& EXT2_INCOMPATIBLE_FEATURE_RECOVER) == 0) {
 		return B_OK;
+	}
+	if (fLogStart == 0)
+		return fFilesystemVolume->ReloadAfterReplay();
 
-	TRACE("Journal::Recover(): Journal needs recovery\n");
-
-	uint32 lastCommitID;
-
-	status_t status = _RecoverPassScan(lastCommitID);
+	uint32 end = fFirstCommitID;
+	status_t status = _WalkLog(kScan, end);
+	if (status == B_OK)
+		status = _WalkLog(kRevoke, end);
+	if (status == B_OK)
+		status = _WalkLog(kReplay, end);
 	if (status != B_OK)
 		return status;
 
-	status = _RecoverPassRevoke(lastCommitID);
+	// Before starting over, make replay durable and forget the copies of
+	// group descriptors and free counts used to find the journal inode.
+	status = fFilesystemVolume->FlushDevice();
 	if (status != B_OK)
 		return status;
-
-	return _RecoverPassReplay(lastCommitID);
+	ioctl(fFilesystemVolume->Device(), B_FLUSH_DRIVE_CACHE);
+	fFirstCommitID = end + 1;
+		// Don't reuse the ID of a possibly incomplete transaction.
+	return fFilesystemVolume->ReloadAfterReplay();
 }
 
 
-// First pass: Find the end of the log
+/*!	Use one bounded parser for all three passes. Scan stops at the first
+	missing commit. Validate all committed data and collect revokes before
+	modifying any home blocks. Sequence numbers wrap modulo 2^32.
+*/
 status_t
-Journal::_RecoverPassScan(uint32& lastCommitID)
+Journal::_WalkLog(RecoveryPass pass, uint32& end)
 {
-	TRACE("Journal Recover: 1st Pass: Scan\n");
-
-	CachedBlock cached(fJournalVolume);
-	JournalHeader* header;
-	uint32 nextCommitID = fFirstCommitID;
-	uint32 nextBlock = fLogStart;
-	fsblock_t nextBlockPos;
-
-	status_t status = MapBlock(nextBlock, nextBlockPos);
-	if (status != B_OK)
-		return status;
-
-	header = (JournalHeader*)cached.SetTo(nextBlockPos);
-
-	while (header->CheckMagic() && header->Sequence() == nextCommitID) {
-		uint32 blockType = header->BlockType();
-
-		if (blockType == JOURNAL_DESCRIPTOR_BLOCK) {
-			if (fChecksumEnabled && !_Checksum((uint8*)header, false)) {
-				ERROR("Journal::_RecoverPassScan(): Invalid checksum\n");
-				return B_BAD_DATA;
-			}
-			uint32 tags = _CountTags(header);
-			nextBlock += tags;
-			TRACE("Journal recover pass scan: Found a descriptor block with "
-				"%" B_PRIu32 " tags\n", tags);
-		} else if (blockType == JOURNAL_COMMIT_BLOCK) {
-			nextCommitID++;
-			TRACE("Journal recover pass scan: Found a commit block. Next "
-				"commit ID: %" B_PRIu32 "\n", nextCommitID);
-		} else if (blockType != JOURNAL_REVOKE_BLOCK) {
-			TRACE("Journal recover pass scan: Reached an unrecognized block, "
-				"assuming as log's end.\n");
-			break;
-		} else {
-			TRACE("Journal recover pass scan: Found a revoke block, "
-				"skipping it\n");
-		}
-
-		nextBlock = _WrapAroundLog(nextBlock + 1);
-
-		status = MapBlock(nextBlock, nextBlockPos);
-		if (status != B_OK)
-			return status;
-
-		header = (JournalHeader*)cached.SetTo(nextBlockPos);
-	}
-
-	TRACE("Journal Recovery pass scan: Last detected transaction ID: %"
-		B_PRIu32 "\n", nextCommitID);
-
-	lastCommitID = nextCommitID;
-	return B_OK;
-}
-
-
-// Second pass: Collect all revoked blocks
-status_t
-Journal::_RecoverPassRevoke(uint32 lastCommitID)
-{
-	TRACE("Journal Recover: 2nd Pass: Revoke\n");
-
-	CachedBlock cached(fJournalVolume);
-	JournalHeader* header;
-	uint32 nextCommitID = fFirstCommitID;
-	uint32 nextBlock = fLogStart;
-	fsblock_t nextBlockPos;
-
-	status_t status = MapBlock(nextBlock, nextBlockPos);
-	if (status != B_OK)
-		return status;
-
-	header = (JournalHeader*)cached.SetTo(nextBlockPos);
-
-	while (nextCommitID < lastCommitID) {
-		if (!header->CheckMagic() || header->Sequence() != nextCommitID) {
-			// Somehow the log is different than the expexted
-			return B_ERROR;
-		}
-
-		uint32 blockType = header->BlockType();
-
-		if (blockType == JOURNAL_DESCRIPTOR_BLOCK)
-			nextBlock += _CountTags(header);
-		else if (blockType == JOURNAL_COMMIT_BLOCK)
-			nextCommitID++;
-		else if (blockType == JOURNAL_REVOKE_BLOCK) {
-			TRACE("Journal::_RecoverPassRevoke(): Found a revoke block\n");
-			status = fRevokeManager->ScanRevokeBlock(
-				(JournalRevokeHeader*)header, nextCommitID);
-
-			if (status != B_OK)
-				return status;
-		} else {
-			WARN("Journal::_RecoverPassRevoke(): Found an unrecognized block\n");
-			break;
-		}
-
-		nextBlock = _WrapAroundLog(nextBlock + 1);
-
-		status = MapBlock(nextBlock, nextBlockPos);
-		if (status != B_OK)
-			return status;
-
-		header = (JournalHeader*)cached.SetTo(nextBlockPos);
-	}
-
-	if (nextCommitID != lastCommitID) {
-		// Possibly because of some sort of IO error
-		TRACE("Journal::_RecoverPassRevoke(): Incompatible commit IDs\n");
-		return B_ERROR;
-	}
-
-	TRACE("Journal recovery pass revoke: Revoked blocks: %" B_PRIu32 "\n",
-		fRevokeManager->NumRevokes());
-
-	return B_OK;
-}
-
-
-// Third pass: Replay log
-status_t
-Journal::_RecoverPassReplay(uint32 lastCommitID)
-{
-	TRACE("Journal Recover: 3rd Pass: Replay\n");
-
-	uint32 nextCommitID = fFirstCommitID;
-	uint32 nextBlock = fLogStart;
-	fsblock_t nextBlockPos;
-
-	status_t status = MapBlock(nextBlock, nextBlockPos);
-	if (status != B_OK)
-		return status;
-
-	CachedBlock cached(fJournalVolume);
-	JournalHeader* header = (JournalHeader*)cached.SetTo(nextBlockPos);
-
-	int count = 0;
-
-	uint8* data = new(std::nothrow) uint8[fBlockSize];
-	if (data == NULL) {
-		TRACE("Journal::_RecoverPassReplay(): Failed to allocate memory for "
-			"data\n");
+	uint8* buffer = new(std::nothrow) uint8[2 * fBlockSize];
+	if (buffer == NULL)
 		return B_NO_MEMORY;
-	}
+	ArrayDeleter<uint8> deleter(buffer);
+	JournalHeader* header = (JournalHeader*)buffer;
+	uint8* data = buffer + fBlockSize;
+	uint32 sequence = fFirstCommitID;
+	uint32 position = fLogStart;
+	uint32 remaining = fLogSize - fFirstLogBlock;
+	const size_t limit = fBlockSize - (fChecksumEnabled ? sizeof(JournalBlockTail) : 0);
 
-	ArrayDeleter<uint8> dataDeleter(data);
+	while (pass == kScan || sequence != end) {
+		if (remaining-- == 0)
+			return B_BAD_DATA;
+		status_t status = _TransferBlock(position, buffer, false);
+		if (status != B_OK)
+			return status;
+		position = _WrapAroundLog(position + 1);
 
-	while (nextCommitID < lastCommitID) {
-		if (!header->CheckMagic() || header->Sequence() != nextCommitID) {
-			// Somehow the log is different than the expected
-			ERROR("Journal::_RecoverPassReplay(): Weird problem with block\n");
-			return B_ERROR;
+		if (!header->CheckMagic() || header->Sequence() != sequence)
+			break;
+		uint32 type = header->BlockType();
+		if (type != JOURNAL_DESCRIPTOR_BLOCK && type != JOURNAL_COMMIT_BLOCK
+			&& type != JOURNAL_REVOKE_BLOCK) {
+			break;
 		}
+		if (fChecksumEnabled && !_Checksum(buffer))
+			return B_BAD_DATA;
 
-		uint32 blockType = header->BlockType();
-
-		if (blockType == JOURNAL_DESCRIPTOR_BLOCK) {
-			JournalBlockTag* last_tag = (JournalBlockTag*)((uint8*)header
-				+ fBlockSize - sizeof(JournalBlockTag));
-
-			for (JournalBlockTag* tag = (JournalBlockTag*)header->data;
-				tag <= last_tag; ++tag) {
-				nextBlock = _WrapAroundLog(nextBlock + 1);
-
-				status = MapBlock(nextBlock, nextBlockPos);
+		if (type == JOURNAL_COMMIT_BLOCK) {
+			sequence++;
+			continue;
+		}
+		if (type == JOURNAL_REVOKE_BLOCK) {
+			if (pass == kRevoke) {
+				status = fRevokeManager->ScanRevokeBlock(
+					(JournalRevokeHeader*)header, sequence, limit, fFeature64bits);
 				if (status != B_OK)
 					return status;
+			}
+			continue;
+		}
 
-				if (!fRevokeManager->Lookup(tag->BlockNumber(),
-						nextCommitID)) {
-					// Block isn't revoked
-					size_t read = read_pos(fJournalVolume->Device(),
-						nextBlockPos * fBlockSize, data, fBlockSize);
-					if (read != fBlockSize)
-						return B_IO_ERROR;
+		size_t offset = sizeof(JournalHeader);
+		for (;;) {
+			if (offset + _TagSize() > limit || remaining-- == 0)
+				return B_BAD_DATA;
 
-					if ((tag->Flags() & JOURNAL_FLAG_ESCAPED) != 0) {
-						// Block is escaped
-						((int32*)data)[0]
-							= B_HOST_TO_BENDIAN_INT32(JOURNAL_MAGIC);
-					}
-
-					TRACE("Journal::_RevoverPassReplay(): Write to %" B_PRIu32
-						"\n", tag->BlockNumber() * fBlockSize);
-					size_t written = write_pos(fFilesystemVolume->Device(),
-						tag->BlockNumber() * fBlockSize, data, fBlockSize);
-
-					if (written != fBlockSize)
-						return B_IO_ERROR;
-
-					++count;
+			const JournalBlockTagV3* tag = (const JournalBlockTagV3*)(buffer + offset);
+			uint32 flags = fChecksumV3Enabled ? tag->Flags()
+				: ((const JournalBlockTag*)tag)->Flags();
+			fsblock_t number = tag->BlockNumber(fFeature64bits);
+			offset += _TagSize();
+			if ((flags & JOURNAL_FLAG_SAME_UUID) == 0) {
+				// Linux can leave the UUID slot zero in an internal journal.
+				static const uint8 emptyUUID[16] = {};
+				if (offset + sizeof(fUUID) > limit
+					|| (memcmp(buffer + offset, fUUID, sizeof(fUUID)) != 0
+						&& memcmp(buffer + offset, emptyUUID, sizeof(emptyUUID)) != 0)) {
+					return B_BAD_DATA;
 				}
+				offset += sizeof(fUUID);
+			}
 
-				if ((tag->Flags() & JOURNAL_FLAG_LAST_TAG) != 0)
-					break;
-				if ((tag->Flags() & JOURNAL_FLAG_SAME_UUID) == 0) {
-					// TODO: Check new UUID with file system UUID
-					tag += 2;
-						// sizeof(JournalBlockTag) = 8
-						// sizeof(UUID) = 16
+			if (number >= fFilesystemVolume->NumBlocks())
+				return B_BAD_DATA;
+			if ((pass == kRevoke && fChecksumV3Enabled)
+				|| (pass == kReplay && !fRevokeManager->Lookup(number, sequence))) {
+				status = _TransferBlock(position, data, false);
+				if (status != B_OK)
+					return status;
+				if (fChecksumV3Enabled && _DataChecksum(sequence, data)
+						!= B_BENDIAN_TO_HOST_INT32(tag->checksum)) {
+					return B_BAD_DATA;
+				}
+				if (pass == kReplay) {
+					if ((flags & JOURNAL_FLAG_ESCAPED) != 0)
+						((JournalHeader*)data)->magic = B_HOST_TO_BENDIAN_INT32(JOURNAL_MAGIC);
+					CachedBlock cached(fFilesystemVolume);
+					uint8* block = cached.SetToWritableWithoutTransaction(number, true);
+					if (block == NULL)
+						return B_IO_ERROR;
+					memcpy(block, data, fBlockSize);
 				}
 			}
-		} else if (blockType == JOURNAL_COMMIT_BLOCK)
-			nextCommitID++;
-		else if (blockType != JOURNAL_REVOKE_BLOCK) {
-			WARN("Journal::_RecoverPassReplay(): Found an unrecognized block\n");
-			break;
-		} // If blockType == JOURNAL_REVOKE_BLOCK we just skip it
-
-		nextBlock = _WrapAroundLog(nextBlock + 1);
-
-		status = MapBlock(nextBlock, nextBlockPos);
-		if (status != B_OK)
-			return status;
-
-		header = (JournalHeader*)cached.SetTo(nextBlockPos);
+			position = _WrapAroundLog(position + 1);
+			if ((flags & JOURNAL_FLAG_LAST_TAG) != 0)
+				break;
+		}
 	}
 
-	if (nextCommitID != lastCommitID) {
-		// Possibly because of some sort of IO error
-		return B_ERROR;
-	}
-
-	TRACE("Journal recovery pass replay: Replayed blocks: %u\n", count);
-
-	return B_OK;
+	if (pass == kScan)
+		end = sequence;
+	return sequence == end ? B_OK : B_BAD_DATA;
 }
 
 
@@ -1316,7 +1030,7 @@ Journal::_FullTransactionSize() const
 size_t
 Journal::_LogBlocks(size_t size) const
 {
-	return size + (size + fDescriptorTags - 1) / fDescriptorTags * 2;
+	return size + (size + fDescriptorTags - 1) / fDescriptorTags + 1;
 }
 
 
@@ -1338,6 +1052,11 @@ Journal::_MainTransactionSize() const
 status_t
 Journal::_TransactionDone(bool success)
 {
+	// Don't group a freeing operation with a later allocation. Otherwise
+	// detaching the latter could put old metadata back into the log after
+	// CheckpointBeforeReuse() has already run for its new owner.
+	bool freed = fBlocksFreed;
+	fBlocksFreed = false;
 	if (!success) {
 		if (fHasSubTransaction) {
 			TRACE("Journal::_TransactionDone(): transaction %" B_PRIu32
@@ -1360,20 +1079,19 @@ Journal::_TransactionDone(bool success)
 	TRACE("Journal::_TransactionDone(): full transaction size: %" B_PRIu32
 		", max transaction size: %" B_PRIu32 ", free log blocks: %" B_PRIu32
 		"\n", size, fMaxTransactionSize, FreeLogBlocks());
-	if (fMaxTransactionSize > 0 && size < fMaxTransactionSize) {
+	if (!freed && fMaxTransactionSize > 0 && size < fMaxTransactionSize) {
 		TRACE("Journal::_TransactionDone(): delaying flush of transaction "
 			"%" B_PRIu32 "\n", fTransactionID);
-
-		// Make sure the transaction fits in the log
-		if (size < FreeLogBlocks())
-			cache_sync_transaction(fFilesystemBlockCache, fTransactionID);
 
 		fUnwrittenTransactions++;
 		TRACE("Journal::_TransactionDone(): returning B_OK\n");
 		return B_OK;
 	}
 
-	return _WriteTransactionToLog();
+	status_t status = _WriteTransactionToLog();
+	if (status == B_OK && freed && fUnwrittenTransactions != 0)
+		status = _WriteTransactionToLog();
+	return status;
 }
 
 
@@ -1399,6 +1117,8 @@ Journal::_TransactionWritten(int32 transactionID, int32 event, void* _logEntry)
 	if (logEntry == journal->fLogEntries.First()) {
 		TRACE("Journal::_TransactionWritten(): Moving start of log to %"
 			B_PRIu32 "\n", logEntry->Start());
+		// Ensure the checkpoint is durable before retiring its log entries.
+		ioctl(journal->fFilesystemVolume->Device(), B_FLUSH_DRIVE_CACHE);
 		journal->fLogStart = logEntry->Start();
 		journal->fFirstCommitID = logEntry->CommitID();
 		TRACE("Journal::_TransactionWritten(): Setting commit ID to %" B_PRIu32
@@ -1406,6 +1126,7 @@ Journal::_TransactionWritten(int32 transactionID, int32 event, void* _logEntry)
 
 		if (journal->_SaveSuperBlock() != B_OK)
 			panic("ext2: Failed to write journal superblock\n");
+		ioctl(journal->fJournalVolume->Device(), B_FLUSH_DRIVE_CACHE);
 	} else {
 		// An earlier transaction is still needed, and so is this part of the
 		// log. It becomes free together with the one of the entry before.

@@ -15,13 +15,13 @@
 
 struct RevokeElement {
 	RevokeElement*	next;	// Next in hash
-	uint32			block;
+	fsblock_t		block;
 	uint32			commitID;
 };
 
 
 struct RevokeHash {
-		typedef uint32			KeyType;
+		typedef fsblock_t		KeyType;
 		typedef	RevokeElement	ValueType;
 
 		size_t HashKey(KeyType key) const
@@ -51,20 +51,20 @@ typedef BOpenHashTable<RevokeHash> RevokeTable;
 
 class HashRevokeManager : public RevokeManager {
 public:
-						HashRevokeManager(bool has64bits);
+						HashRevokeManager();
 	virtual				~HashRevokeManager();
 
 			status_t	Init();
 
-	virtual	status_t	Insert(uint32 block, uint32 commitID);
-	virtual	status_t	Remove(uint32 block);
-	virtual	bool		Lookup(uint32 block, uint32 commitID);
+	virtual	status_t	Insert(fsblock_t block, uint32 commitID);
+	virtual	status_t	Remove(fsblock_t block);
+	virtual	bool		Lookup(fsblock_t block, uint32 commitID);
 
 	static	int			Compare(void* element, const void* key);
 	static	uint32		Hash(void* element, const void* key, uint32 range);
 
 protected:
-			status_t	_ForceInsert(uint32 block, uint32 commitID);
+			status_t	_ForceInsert(fsblock_t block, uint32 commitID);
 
 private:
 			RevokeTable*	fHash;

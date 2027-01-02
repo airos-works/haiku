@@ -129,6 +129,7 @@ public:
 									fsblock_t start, uint32 length);
 
 			status_t			LoadSuperBlock();
+			status_t			ReloadAfterReplay();
 			status_t			WriteSuperBlock(Transaction& transaction);
 
 			// cache access
@@ -161,6 +162,7 @@ private:
 									int32 index);
 			void				_SuperBlockChecksumSeed();
 			bool				_VerifySuperBlock();
+			status_t			_SetRecoveryFlag(bool required);
 
 private:
 			mutex				fLock;

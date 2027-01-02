@@ -47,7 +47,7 @@ InodeJournal::InodeJournal(Inode* inode)
 		TRACE("InodeJournal::InodeJournal(): Inode's file cache disabled "
 			"successfully\n");
 		HashRevokeManager* revokeManager = new(std::nothrow)
-			HashRevokeManager(volume->Has64bitFeature());
+			HashRevokeManager();
 		TRACE("InodeJournal::InodeJournal(): Allocated a hash revoke "
 			"manager at %p\n", revokeManager);
 
@@ -86,5 +86,10 @@ status_t
 InodeJournal::MapBlock(off_t logical, fsblock_t& physical)
 {
 	TRACE("InodeJournal::MapBlock()\n");
-	return fInode->FindBlock(logical * fBlockSize, physical);
+	if (logical < 0 || logical >= fInode->Size() / fBlockSize)
+		return B_BAD_DATA;
+	status_t status = fInode->FindBlock(logical * fBlockSize, physical);
+	if (status != B_OK)
+		return status;
+	return physical > 0 && physical < fJournalVolume->NumBlocks() ? B_OK : B_BAD_DATA;
 }
