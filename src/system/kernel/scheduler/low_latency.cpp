@@ -8,6 +8,7 @@
 
 #include "scheduler_common.h"
 #include "scheduler_cpu.h"
+#include "scheduler_locking.h"
 #include "scheduler_modes.h"
 #include "scheduler_profiler.h"
 #include "scheduler_thread.h"
@@ -165,6 +166,45 @@ choose_core(const ThreadData* threadData)
 }
 
 
+/*!	With more runnable threads than processors, but fewer than twice
+	as many, some get a processor to themselves and others only half of
+	one. Moving a thread between the two leaves the loads just as close.
+	Pass the extra thread to the next core occasionally so that everyone
+	gets a turn. Only consider a thread that has used up its quantum: its
+	replacement is already off the queue but both loads still count.
+*/
+static CoreEntry*
+rotate_share(const ThreadData* thread, CoreEntry* core)
+{
+	if (gHeterogeneousCores || core->CPUCount() != 1 || core->ThreadCount() != 1
+		|| core->RunnableLoad() < kMaxLoad + kVeryHighLoad
+		|| thread->GetThread() != thread_get_current_thread()
+		|| thread->IsRealTime() || !thread->IsPenalized())
+		return core;
+
+	uint32 now = (uint32)system_time();
+	thread_id id = thread->GetThread()->id;
+	if (!core->CanRotate(now, id))
+		return core;
+
+	CoreEntry* next = &gCoreEntries[(core->ID() + 1) % gCoreCount];
+	if (next->CPUCount() != 1 || next->ThreadCount() != 1
+		|| next->RunnableLoad() < kVeryHighLoad
+		|| next->RunnableLoad() > kMaxLoad
+		|| !next->CanRotate(now, -1))
+		return core;
+
+	CoreCPUHeapLocker locker(next);
+	CPUEntry* cpu = next->CPUHeap()->PeekRoot();
+	if (cpu == NULL || CPUPriorityHeap::GetKey(cpu) >= B_FIRST_REAL_TIME_PRIORITY)
+		return core;
+
+	core->RecordRotation(now, -1);
+	next->RecordRotation(now, id);
+	return next;
+}
+
+
 static CoreEntry*
 rebalance(const ThreadData* threadData)
 {
@@ -218,11 +258,20 @@ rebalance(const ThreadData* threadData)
 			return idle;
 	}
 
-	// Get the least loaded core.
-	ReadSpinLocker coreLocker(gCoreHeapsLock);
 	CPUSet mask = threadData->GetCPUMask();
 	const bool useMask = !mask.IsEmpty();
 
+	// Only count runnable threads here. The heap's estimate includes
+	// sleepers until the next measurement, which can be indefinitely far
+	// away on a busy core whose load doesn't change.
+	if (!useMask) {
+		CoreEntry* target = rotate_share(threadData, core);
+		if (target != core)
+			return target;
+	}
+
+	// Get the least loaded core.
+	ReadSpinLocker coreLocker(gCoreHeapsLock);
 	int32 index = 0;
 	CoreEntry* other;
 	do {

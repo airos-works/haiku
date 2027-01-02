@@ -578,6 +578,8 @@ CoreEntry::CoreEntry()
 	fCPUCount(0),
 	fIdleCPUCount(0),
 	fThreadCount(0),
+	fRotationTime(0),
+	fLastArrival(-1),
 	fActiveTime(0),
 	fLoad(0),
 	fCurrentLoad(0),
@@ -597,6 +599,26 @@ CoreEntry::Init(int32 id, PackageEntry* package)
 {
 	fCoreID = id;
 	fPackage = package;
+}
+
+
+bool
+CoreEntry::CanRotate(uint32 now, thread_id thread)
+{
+	// Keep a pair together for several quanta. Then prefer moving the
+	// resident thread, so the newcomer in turn gets the core to itself.
+	const uint32 kRotationInterval = 50000;
+	uint32 age = now - (uint32)atomic_get(&fRotationTime);
+	return age >= kRotationInterval && (age >= 2 * kRotationInterval || thread < 0
+		|| atomic_get(&fLastArrival) != thread);
+}
+
+
+void
+CoreEntry::RecordRotation(uint32 now, thread_id thread)
+{
+	atomic_set(&fLastArrival, thread);
+	atomic_set(&fRotationTime, now);
 }
 
 

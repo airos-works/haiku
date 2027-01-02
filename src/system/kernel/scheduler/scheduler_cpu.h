@@ -169,6 +169,9 @@ public:
 
 	inline				int32			GetLoad() const;
 	inline				int32			GetRequestedLoad() const;
+						int32			RunnableLoad() { return atomic_get(&fCurrentLoad); }
+						bool			CanRotate(uint32 now, thread_id thread);
+						void			RecordRotation(uint32 now, thread_id thread);
 	// the run queue lock must be held
 	inline				const ThreadRunQueue&	RunQueue() const
 											{ return fRunQueue; }
@@ -207,6 +210,8 @@ private:
 						spinlock		fCPULock;
 
 						int32			fThreadCount;
+						int32			fRotationTime;
+						thread_id		fLastArrival;
 						ThreadRunQueue	fRunQueue;
 						spinlock		fQueueLock;
 
